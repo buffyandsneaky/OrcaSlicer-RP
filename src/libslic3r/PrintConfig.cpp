@@ -13585,6 +13585,12 @@ CLIMiscConfigDef::CLIMiscConfigDef()
     def->tooltip = L("Automatically export current configuration to the specified file.");
 */
 
+    // InstanceCheck interprets this switch before forwarding files to another window.
+    def = this->add("no_single_instance", coBool);
+    def->label = L("Open a separate application instance");
+    def->tooltip = L("Open this run in its own window regardless of the single-instance preference.");
+    def->set_default_value(new ConfigOptionBool(false));
+
     def = this->add("datadir", coString);
     def->label = L("Data directory");
     def->tooltip = L("Load and store settings at the given directory. This is useful for maintaining different profiles or including configurations from a network storage.");

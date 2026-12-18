@@ -14,6 +14,7 @@
 #include <boost/container/small_vector.hpp>
 #include <boost/log/trivial.hpp>
 #include <cmath>
+#include <chrono>
 #include <cassert>
 #include <cfloat>
 #include <cstddef>
@@ -27,12 +28,38 @@
 #include <utility>
 #include <vector>
 #include <queue>
+#include <unordered_map>
 
 #ifndef NDEBUG
 //    #define EXPENSIVE_DEBUG_CHECKS
 #endif // NDEBUG
 
 namespace Slic3r {
+
+namespace {
+// Aggregate subdivision cost per brush traversal; tracing never logs per child.
+thread_local unsigned traced_splits;
+thread_local std::chrono::steady_clock::duration traced_split_time;
+const bool trace_paint_stages = std::getenv("ORCA_PAINT_TRACE") != nullptr;
+class TraversalTimer {
+    TriangleSelector::TraversalStats &m_stats;
+    std::chrono::steady_clock::time_point m_start = std::chrono::steady_clock::now();
+public:
+    TraversalTimer(TriangleSelector::TraversalStats &stats, const char *stage) : m_stats(stats) {
+        m_stats = {stage, 0, 0.};
+        if (trace_paint_stages) {
+            traced_splits = 0;
+            traced_split_time = {};
+        }
+    }
+    ~TraversalTimer() {
+        m_stats.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - m_start).count();
+        if (trace_paint_stages && traced_splits)
+            BOOST_LOG_TRIVIAL(info) << "paint_split count=" << traced_splits << " us="
+                << std::chrono::duration_cast<std::chrono::microseconds>(traced_split_time).count();
+    }
+};
+}
 
 // Check if the line is whole inside the sphere, or it is partially inside (intersecting) the sphere.
 // Inspired by Christer Ericson's Real-Time Collision Detection, pp. 177-179.
@@ -300,9 +327,14 @@ int TriangleSelector::select_unsplit_triangle(const Vec3f &hit, int facet_idx) c
     return this->select_unsplit_triangle(hit, facet_idx, neighbors);
 }
 
-void TriangleSelector::select_patch(int facet_start, std::unique_ptr<Cursor> &&cursor, EnforcerBlockerType new_state, const Transform3d& trafo_no_translate, bool triangle_splitting, float highlight_by_angle_deg, const Vec3f &up_direction, const bool select_partially)
+void TriangleSelector::select_patch(int facet_start, std::unique_ptr<Cursor> &&cursor, EnforcerBlockerType new_state, const Transform3d& trafo_no_translate, bool triangle_splitting, float highlight_by_angle_deg, const Vec3f &up_direction, const bool select_partially, const FacetMask *editable_facets)
 {
+    TraversalTimer timer(m_traversal_stats, "Brush");
     assert(facet_start < m_orig_size_indices);
+    if (!editable_facets)
+        editable_facets = paint_region();
+    if (editable_facets && editable_facets->size() != size_t(m_orig_size_indices))
+        return;
 
     // Save current cursor center, squared radius and camera direction, so we don't
     // have to pass it around.
@@ -328,51 +360,65 @@ void TriangleSelector::select_patch(int facet_start, std::unique_ptr<Cursor> &&c
 
     const float highlight_angle_limit = -cos(Geometry::deg2rad(highlight_by_angle_deg));
 
+    const Matrix3f normal_matrix = trafo_no_translate.linear().inverse().transpose().cast<float>();
+
     // BBS
     std::vector<int> start_facets;
     HeightRange* hr_cursor = dynamic_cast<HeightRange*>(m_cursor.get());
     if (hr_cursor) {
-        for (int facet_id = 0; facet_id < m_orig_size_indices; facet_id++) {
+        auto add_intersecting_facet = [&](int facet_id) {
             const Triangle& tr = m_triangles[facet_id];
-            if (m_cursor->is_edge_inside_cursor(tr, m_vertices)) {
+            if (m_cursor->is_edge_inside_cursor(tr, m_vertices))
                 start_facets.push_back(facet_id);
-            }
-        }
+        };
+        if (editable_facets) {
+            for (auto face = editable_facets->find_first(); face != FacetMask::npos; face = editable_facets->find_next(face))
+                add_intersecting_facet(int(face));
+        } else
+            for (int face = 0; face < m_orig_size_indices; ++face)
+                add_intersecting_facet(face);
     }
     else {
+        if (editable_facets && (facet_start < 0 || !editable_facets->test(facet_start)))
+            return;
         start_facets.push_back(facet_start);
     }
 
+    if (start_facets.empty())
+        return;
+
     // Keep track of facets of the original mesh we already processed.
-    std::vector<bool> visited(m_orig_size_indices, false);
+    m_visited.begin(m_orig_size_indices);
 
     for (int i = 0; i < start_facets.size(); i++) {
         int start_facet_id = start_facets[i];
-        if (visited[start_facet_id])
+        if (m_visited.contains(start_facet_id))
             continue;
 
         // Now start with the facet the pointer points to and check all adjacent facets.
         std::vector<int> facets_to_check;
         facets_to_check.reserve(16);
         facets_to_check.emplace_back(start_facet_id);
+        m_visited.mark(start_facet_id);
 
         // Breadth-first search around the hit point. facets_to_check may grow significantly large.
         // Head of the bread-first facets_to_check FIFO.
         int facet_idx = 0;
         while (facet_idx < int(facets_to_check.size())) {
             int          facet = facets_to_check[facet_idx];
-            const Vec3f& facet_normal = m_face_normals[m_triangles[facet].source_triangle];
-            Matrix3f     normal_matrix = static_cast<Matrix3f>(trafo_no_translate.matrix().block(0, 0, 3, 3).inverse().transpose().cast<float>());
-            float        world_normal_dot = (normal_matrix * facet_normal).normalized().dot(up_direction);
-            if (!visited[facet] && (highlight_by_angle_deg == 0.f || world_normal_dot < highlight_angle_limit)) {
+            ++m_traversal_stats.candidates;
+            if (highlight_by_angle_deg == 0.f ||
+                (normal_matrix * m_face_normals[facet]).normalized().dot(up_direction) < highlight_angle_limit) {
                 if (select_triangle(facet, new_state, triangle_splitting, select_partially)) {
                     // add neighboring facets to list to be processed later
                     for (int neighbor_idx : m_neighbors[facet])
-                        if (neighbor_idx >= 0 && m_cursor->is_facet_visible(neighbor_idx, m_face_normals))
+                        if (neighbor_idx >= 0 && !m_visited.contains(neighbor_idx) && (!editable_facets || editable_facets->test(neighbor_idx)) &&
+                            m_cursor->is_facet_visible(neighbor_idx, m_face_normals)) {
+                            m_visited.mark(neighbor_idx);
                             facets_to_check.push_back(neighbor_idx);
+                        }
                 }
             }
-            visited[facet] = true;
             ++facet_idx;
         }
     }
@@ -391,7 +437,13 @@ void TriangleSelector::seed_fill_select_triangles(const Vec3f &hit, int facet_st
                                                   const ClippingPlane &clp, float seed_fill_angle, float highlight_by_angle_deg,
                                                   const Vec3f &up_direction, bool force_reselection)
 {
+    TraversalTimer timer(m_traversal_stats, "Smart fill");
     assert(facet_start < m_orig_size_indices);
+
+    if (!editable_original(facet_start)) {
+        seed_fill_unselect_all_triangles();
+        return;
+    }
 
     // Recompute seed fill only if the cursor is pointing on facet unselected by seed fill or a clipping plane is active.
     if (int start_facet_idx = select_unsplit_triangle(hit, facet_start); start_facet_idx >= 0 && m_triangles[start_facet_idx].is_selected_by_seed_fill() && !force_reselection && !clp.is_active())
@@ -399,47 +451,31 @@ void TriangleSelector::seed_fill_select_triangles(const Vec3f &hit, int facet_st
 
     this->seed_fill_unselect_all_triangles();
 
-    std::vector<bool> visited(m_triangles.size(), false);
-    std::queue<int>   facet_queue;
-    facet_queue.push(facet_start);
+    m_visited.begin(m_orig_size_indices);
+    std::queue<int> queue;
+    queue.push(facet_start);
+    m_visited.mark(facet_start);
+    const double facet_angle_limit = cos(Geometry::deg2rad(seed_fill_angle)) - EPSILON;
+    const float highlight_angle_limit = -cos(Geometry::deg2rad(highlight_by_angle_deg));
+    const Matrix3f normal_matrix = trafo_no_translate.linear().inverse().transpose().cast<float>();
 
-    const double facet_angle_limit     = cos(Geometry::deg2rad(seed_fill_angle)) - EPSILON;
-    const float  highlight_angle_limit = -cos(Geometry::deg2rad(highlight_by_angle_deg));
-
-    // Depth-first traversal of neighbors of the face hit by the ray thrown from the mouse cursor.
-    while (!facet_queue.empty()) {
-        int current_facet = facet_queue.front();
-        facet_queue.pop();
-
-        const Vec3f &facet_normal = m_face_normals[m_triangles[current_facet].source_triangle];
-        Matrix3f     normal_matrix  = static_cast<Matrix3f>(trafo_no_translate.matrix().block(0, 0, 3, 3).inverse().transpose().cast<float>());
-        float        world_normal_dot = (normal_matrix * facet_normal).normalized().dot(up_direction);
-        if (!visited[current_facet] && (highlight_by_angle_deg == 0.f || world_normal_dot < highlight_angle_limit)) {
-            if (m_triangles[current_facet].is_split()) {
-                for (int split_triangle_idx = 0; split_triangle_idx <= m_triangles[current_facet].number_of_split_sides(); ++split_triangle_idx) {
-                    assert(split_triangle_idx < int(m_triangles[current_facet].children.size()));
-                    assert(m_triangles[current_facet].children[split_triangle_idx] < int(m_triangles.size()));
-                    if (int child = m_triangles[current_facet].children[split_triangle_idx]; !visited[child])
-                        // Child triangle shares normal with its parent. Select it.
-                        facet_queue.push(child);
-                }
-            } else
-                m_triangles[current_facet].select_by_seed_fill();
-
-            if (current_facet < m_orig_size_indices)
-                // Propagate over the original triangles.
-                for (int neighbor_idx : m_neighbors[current_facet]) {
-                    assert(neighbor_idx >= -1);
-                    if (neighbor_idx >= 0 && !visited[neighbor_idx] && !is_facet_clipped(neighbor_idx, clp)) {
-                        // Check if neighbour_facet_idx is satisfies angle in seed_fill_angle and append it to facet_queue if it do.
-                        const Vec3f &n1 = m_face_normals[m_triangles[neighbor_idx].source_triangle];
-                        const Vec3f &n2 = m_face_normals[m_triangles[current_facet].source_triangle];
-                        if (std::clamp(n1.dot(n2), 0.f, 1.f) >= facet_angle_limit)
-                            facet_queue.push(neighbor_idx);
-                    }
-                }
+    while (!queue.empty()) {
+        const int original = queue.front();
+        queue.pop();
+        ++m_traversal_stats.candidates;
+        const Vec3f &normal = m_face_normals[original];
+        if (highlight_by_angle_deg != 0.f && !((normal_matrix * normal).normalized().dot(up_direction) < highlight_angle_limit))
+            continue;
+        // Subdivision preserves the original's normal and regional membership.
+        visit_leaves(original, [&](Triangle &leaf) { preview_leaf(leaf); });
+        for (int neighbor : m_neighbors[original]) {
+            if (neighbor < 0 || m_visited.contains(neighbor) || !editable_original(neighbor) || is_facet_clipped(neighbor, clp))
+                continue;
+            if (std::clamp(m_face_normals[neighbor].dot(normal), 0.f, 1.f) >= facet_angle_limit) {
+                m_visited.mark(neighbor);
+                queue.push(neighbor);
+            }
         }
-        visited[current_facet] = true;
     }
 }
 
@@ -575,13 +611,13 @@ std::vector<int> TriangleSelector::coplanar_facets(int facet_start, const PlaneR
     auto is_overhang = [&](const Vec3f &normal) {
         return highlight_by_angle_deg == 0.f || (normal_matrix * normal).normalized().dot(up_direction) < highlight_limit;
     };
-    if (!is_overhang(range.normal))
+    if (!editable_original(facet_start) || !is_overhang(range.normal))
         return {};
 
     // What a face within the range is to the fill: parallel to the plane, or at another angle, which only the connected fill takes
     enum class Kind : char { None, Parallel, Other };
     auto kind = [&](int facet_idx) {
-        if (!range.contains(m_triangles[facet_idx], m_vertices))
+        if (!editable_original(facet_idx) || !range.contains(m_triangles[facet_idx], m_vertices))
             return Kind::None;
         // Parallel faces share the start face's normal, so its overhang test covers them
         const Vec3f &face_normal = m_face_normals[facet_idx];
@@ -658,28 +694,33 @@ std::vector<int> TriangleSelector::coplanar_facets(int facet_start, const PlaneR
     };
     for (const int facet : facets)
         for (int edge = 0; edge < 3; ++edge)
-            if (m_neighbors[facet][edge] < 0)
+            if (m_neighbors[facet][edge] < 0 || !editable_original(m_neighbors[facet][edge]))
                 for (int vert_idx : edge_vertices(facet, edge))
                     open_vertex[vert_idx] = true;
     for (const int facet : facets)
         for (int edge = 0; edge < 3; ++edge) {
-            const int neighbor = m_neighbors[facet][edge];
+            const int adjacent = m_neighbors[facet][edge];
+            const int neighbor = adjacent >= 0 && editable_original(adjacent) ? adjacent : -1;
             if (neighbor >= 0 && taken[neighbor])
                 continue;
             if (neighbor >= 0 && patch[neighbor] == -1) {
                 patch[neighbor] = int(border.size());
                 std::vector<int> queue = { neighbor };
+                bool touches_locked_face = false;
                 while (!queue.empty()) {
                     const int current = queue.back();
                     queue.pop_back();
-                    for (int next : m_neighbors[current])
-                        if (next >= 0 && !taken[next] && patch[next] == -1) {
+                    for (int next : m_neighbors[current]) {
+                        if (next >= 0 && !editable_original(next))
+                            touches_locked_face = true;
+                        else if (next >= 0 && !taken[next] && patch[next] == -1) {
                             patch[next] = int(border.size());
                             queue.emplace_back(next);
                         }
+                    }
                 }
                 border.emplace_back(no_extent);
-                open.emplace_back(false);
+                open.emplace_back(touches_locked_face);
             }
             const int id = neighbor >= 0 ? patch[neighbor] : 0;
             for (int vert_idx : edge_vertices(facet, edge)) {
@@ -713,7 +754,7 @@ void TriangleSelector::coplanar_seed_fill(const PlaneRange &range, std::vector<i
         if (tr.is_split())
             facets.insert(facets.end(), tr.children.begin(), tr.children.begin() + tr.number_of_split_sides() + 1);
         else
-            tr.select_by_seed_fill();
+            preview_leaf(tr);
     }
 }
 
@@ -768,6 +809,11 @@ void TriangleSelector::coplanar_paint_triangles(int facet_start, const Transform
 // BBS: add seed_fill_angle parameter
 void TriangleSelector::bucket_fill_select_triangles(const Vec3f& hit, int facet_start, const ClippingPlane &clp, float seed_fill_angle, bool propagate, bool force_reselection)
 {
+    TraversalTimer timer(m_traversal_stats, "Bucket fill");
+    if (!editable_original(facet_start)) {
+        seed_fill_unselect_all_triangles();
+        return;
+    }
     int start_facet_idx = select_unsplit_triangle(hit, facet_start);
     assert(start_facet_idx != -1);
     // Recompute bucket fill only if the cursor is pointing on facet unselected by bucket fill or a clipping plane is active.
@@ -779,7 +825,7 @@ void TriangleSelector::bucket_fill_select_triangles(const Vec3f& hit, int facet_
     this->seed_fill_unselect_all_triangles();
 
     if (!propagate) {
-        m_triangles[start_facet_idx].select_by_seed_fill();
+        preview_leaf(m_triangles[start_facet_idx]);
         return;
     }
 
@@ -802,35 +848,67 @@ void TriangleSelector::bucket_fill_select_triangles(const Vec3f& hit, int facet_
         return touching_triangles;
     };
 
-    auto [neighbors, neighbors_propagated] = this->precompute_all_neighbors();
-    std::vector<bool>  visited(m_triangles.size(), false);
+    // Original adjacency is immutable. Materialize child adjacency only for
+    // subdivided original faces actually reached by the fill.
+    using Neighbors = std::pair<Vec3i32, Vec3i32>;
+    std::unordered_map<int, Neighbors> child_edges;
+    auto cache_children = [&](auto &&self, int index, const Neighbors &edges) -> void {
+        const Triangle &tr = m_triangles[index];
+        if (!tr.is_split()) {
+            child_edges.emplace(index, edges);
+            return;
+        }
+        for (int i = 0; i <= tr.number_of_split_sides(); ++i) {
+            Vec3i32 exact = child_neighbors(tr, edges.first, i);
+            self(self, tr.children[i], {exact, child_neighbors_propagated(tr, edges.second, i, exact)});
+        }
+    };
+    m_visited.begin(m_triangles.size());
     std::queue<int>    facet_queue;
 
+    m_visited.mark(start_facet_idx);
     facet_queue.push(start_facet_idx);
     while (!facet_queue.empty()) {
         int current_facet = facet_queue.front();
         facet_queue.pop();
         assert(!m_triangles[current_facet].is_split());
 
-        if (!visited[current_facet]) {
-            m_triangles[current_facet].select_by_seed_fill();
+        ++m_traversal_stats.candidates;
+        preview_leaf(m_triangles[current_facet]);
 
-            std::vector<int> touching_triangles = get_all_touching_triangles(current_facet, neighbors[current_facet], neighbors_propagated[current_facet]);
-            for(const int tr_idx : touching_triangles) {
-                if (tr_idx < 0 || visited[tr_idx] || m_triangles[tr_idx].get_state() != start_facet_state || is_facet_clipped(tr_idx, clp))
-                    continue;
+        const int original = m_triangles[current_facet].source_triangle;
+        auto enqueue = [&](int tr_idx) {
+            if (tr_idx < 0 || m_visited.contains(tr_idx) || !editable_original(m_triangles[tr_idx].source_triangle) || m_triangles[tr_idx].get_state() != start_facet_state || is_facet_clipped(tr_idx, clp))
+                return;
 
-                const Vec3f& n1 = m_face_normals[m_triangles[tr_idx].source_triangle];
-                const Vec3f& n2 = m_face_normals[m_triangles[current_facet].source_triangle];
-                if (seed_fill_angle >= -EPSILON && std::clamp(n1.dot(n2), 0.f, 1.f) < facet_angle_limit)
-                    continue;
+            const Vec3f& n1 = m_face_normals[m_triangles[tr_idx].source_triangle];
+            const Vec3f& n2 = m_face_normals[m_triangles[current_facet].source_triangle];
+            if (seed_fill_angle >= -EPSILON && std::clamp(n1.dot(n2), 0.f, 1.f) < facet_angle_limit)
+                return;
 
-                assert(!m_triangles[tr_idx].is_split());
-                facet_queue.push(tr_idx);
+            assert(!m_triangles[tr_idx].is_split());
+            m_visited.mark(tr_idx);
+            facet_queue.push(tr_idx);
+        };
+        const auto &adj = m_neighbors[original];
+        if (original == current_facet && std::none_of(adj.data(), adj.data() + 3, [&](int n) {
+                return n >= 0 && m_triangles[n].is_split();
+            })) {
+            for (int neighbor : adj)
+                enqueue(neighbor);
+        } else {
+            Neighbors edges(adj, adj);
+            if (original != current_facet) {
+                auto child = child_edges.find(current_facet);
+                if (child == child_edges.end()) {
+                    cache_children(cache_children, original, edges);
+                    child = child_edges.find(current_facet);
+                }
+                edges = child->second;
             }
+            for (int neighbor : get_all_touching_triangles(current_facet, edges.first, edges.second))
+                enqueue(neighbor);
         }
-
-        visited[current_facet] = true;
     }
 }
 
@@ -849,8 +927,12 @@ bool TriangleSelector::select_triangle(int facet_idx, EnforcerBlockerType type, 
     Vec3i32 neighbors = m_neighbors[facet_idx];
     assert(this->verify_triangle_neighbors(m_triangles[facet_idx], neighbors));
 
+    const bool already_painted = !m_triangles[facet_idx].is_split() && m_triangles[facet_idx].get_state() == type;
     if (! select_triangle_recursive(facet_idx, neighbors, type, triangle_splitting, select_partially))
         return false;
+
+    if (!already_painted)
+        mark_paint_changed(facet_idx);
 
     // In case that all children are leafs and have the same state now,
     // they may be removed and substituted by the parent triangle.
@@ -1247,6 +1329,9 @@ bool TriangleSelector::select_triangle_recursive(int facet_idx, const Vec3i32 &n
 void TriangleSelector::set_facet(int facet_idx, EnforcerBlockerType state)
 {
     assert(facet_idx < m_orig_size_indices);
+    if (!m_triangles[facet_idx].is_split() && m_triangles[facet_idx].get_state() == state)
+        return;
+    mark_paint_changed(facet_idx);
     undivide_triangle(facet_idx);
     assert(! m_triangles[facet_idx].is_split());
     m_triangles[facet_idx].set_state(state);
@@ -1307,7 +1392,12 @@ void TriangleSelector::split_triangle(int facet_idx, const Vec3i32 &neighbors)
     tr->set_division(int(sides_to_split.size()),
         sides_to_split.size() == 2 ? side_to_keep : sides_to_split[0]);
 
+    const auto start = trace_paint_stages ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     perform_split(facet_idx, neighbors, old_type);
+    if (trace_paint_stages) {
+        ++traced_splits;
+        traced_split_time += std::chrono::steady_clock::now() - start;
+    }
 }
 
 // Is pointer in a triangle?
@@ -1552,10 +1642,27 @@ void TriangleSelector::remap_triangle_state(const EnforcerBlockerStateMap& state
     if (m_triangles.empty())
         return;
 
+    if (paint_region()) {
+        for (auto root = m_paint_region->find_first(); root < size_t(m_orig_size_indices); root = m_paint_region->find_next(root))
+            visit_leaves(int(root), [&](Triangle &tr) {
+                const auto to = state_map[size_t(tr.get_state())];
+                if (tr.get_state() != to) {
+                    mark_paint_changed(int(root));
+                    tr.set_state(to);
+                }
+            });
+        return;
+    }
+    m_dirty_paint_pages.set();
+    m_dirty_render_tiles.set();
+    m_dirty_model_pages.set();
+    if (state_map[0] != EnforcerBlockerType::NONE)
+        m_possible_paint_pages.set();
+    m_model_paint_changed = true;
     tbb::parallel_for(tbb::blocked_range<size_t>(0, m_triangles.size()), [this, &state_map](const tbb::blocked_range<size_t>& range) {
         for (size_t i = range.begin(); i != range.end(); ++i) {
             Triangle& tr = m_triangles[i];
-            if (tr.valid()) {
+            if (tr.valid() && !tr.is_split() && editable_original(tr.source_triangle)) {
                 const auto current_state = static_cast<size_t>(tr.get_state());
                 tr.set_state(state_map[current_state]);
             }
@@ -1567,6 +1674,26 @@ TriangleSelector::TriangleSelector(const TriangleMesh& mesh, float edge_limit)
     : m_mesh{mesh}, m_neighbors(its_face_neighbors(mesh.its)), m_face_normals(its_face_normals(mesh.its)), m_edge_limit(edge_limit)
 {
     reset();
+}
+
+void TriangleSelector::set_paint_region(std::shared_ptr<const FacetMask> region)
+{
+    if (m_paint_region == region)
+        return;
+    m_paint_region = std::move(region);
+    seed_fill_unselect_all_triangles();
+    m_coplanar_enclosed.clear();
+}
+
+void TriangleSelector::erase_paint()
+{
+    if (!paint_region()) {
+        reset();
+        return;
+    }
+    for (size_t i = m_paint_region->find_first(); i < size_t(m_orig_size_indices); i = m_paint_region->find_next(i))
+        set_facet(int(i), EnforcerBlockerType::NONE);
+    seed_fill_unselect_all_triangles();
 }
 
 void TriangleSelector::reset()
@@ -1586,6 +1713,22 @@ void TriangleSelector::reset()
     }
     m_orig_size_vertices = int(m_vertices.size());
     m_orig_size_indices  = int(m_triangles.size());
+    const size_t pages = (m_triangles.size() + paint_page_size - 1) / paint_page_size;
+    m_locked_geometry_changed = true;
+    m_dirty_model_pages.resize(pages);
+    m_dirty_model_pages.set();
+    m_page_states.clear();
+    m_dirty_render_tiles.resize((m_triangles.size() + render_tile_size - 1) / render_tile_size);
+    m_dirty_render_tiles.set();
+    m_dirty_paint_pages.resize((m_triangles.size() + render_page_size - 1) / render_page_size);
+    m_dirty_paint_pages.set();
+    m_possible_paint_pages.resize(pages);
+    m_possible_paint_pages.reset();
+    m_contour_changed = true;
+    m_has_preview = false;
+    m_preview_roots.resize(m_triangles.size());
+    m_preview_roots.reset();
+    m_model_paint_changed = true;
 }
 
 void TriangleSelector::set_edge_limit(float edge_limit)
@@ -1735,26 +1878,34 @@ indexed_triangle_set TriangleSelector::get_facets(EnforcerBlockerType state) con
 // BBS
 void TriangleSelector::get_facets(std::vector<indexed_triangle_set>& facets_per_type) const
 {
+    const size_t states = size_t(EnforcerBlockerType::ExtruderMax) + 1;
     facets_per_type.clear();
-
-    for (int type = (int)EnforcerBlockerType::NONE; type <= (int)EnforcerBlockerType::ExtruderMax; type++) {
-        facets_per_type.emplace_back();
-        indexed_triangle_set& its = facets_per_type.back();
-        std::vector<int> vertex_map(m_vertices.size(), -1);
-
-        for (const Triangle& tr : m_triangles) {
-            if (tr.valid() && !tr.is_split() && tr.get_state() == (EnforcerBlockerType)type) {
-                stl_triangle_vertex_indices indices;
-                for (int i = 0; i < 3; ++i) {
-                    int j = tr.verts_idxs[i];
-                    if (vertex_map[j] == -1) {
-                        vertex_map[j] = int(its.vertices.size());
-                        its.vertices.emplace_back(m_vertices[j].v);
-                    }
-                    indices[i] = vertex_map[j];
+    facets_per_type.resize(states);
+    std::vector<std::vector<int>> by_state(states);
+    for (size_t i = 0; i < m_triangles.size(); ++i) {
+        const auto &tr = m_triangles[i];
+        if (tr.valid() && !tr.is_split() && size_t(tr.get_state()) < states)
+            by_state[size_t(tr.get_state())].push_back(int(i));
+    }
+    // Keep original ordering within each state and visit only its own faces.
+    // The state stamp reuses one vertex map without clearing it per filament.
+    std::vector<std::pair<int,int>> mapped(m_vertices.size(), {-1, -1});
+    for (size_t state = 0; state < states; ++state) {
+        auto &its = facets_per_type[state];
+        its.indices.reserve(by_state[state].size());
+        for (int index : by_state[state]) {
+            const auto &tr = m_triangles[index];
+            stl_triangle_vertex_indices indices;
+            for (int k = 0; k < 3; ++k) {
+                const int v = tr.verts_idxs[k];
+                auto &entry = mapped[v];
+                if (entry.first != int(state)) {
+                    entry = {int(state), int(its.vertices.size())};
+                    its.vertices.push_back(m_vertices[v].v);
                 }
-                its.indices.emplace_back(indices);
+                indices(k) = entry.second;
             }
+            its.indices.push_back(indices);
         }
     }
 }
@@ -1894,7 +2045,9 @@ void TriangleSelector::get_facets_split_by_tjoints(const Vec3i32 &vertices, cons
 
 std::vector<Vec2i32> TriangleSelector::get_seed_fill_contour() const {
     std::vector<Vec2i32> edges_out;
-    for (int facet_idx = 0; facet_idx < this->m_orig_size_indices; ++facet_idx) {
+    if (!m_has_preview)
+        return edges_out;
+    for (auto facet_idx = m_preview_roots.find_first(); facet_idx != FacetMask::npos; facet_idx = m_preview_roots.find_next(facet_idx)) {
         const Vec3i32 neighbors = m_neighbors[facet_idx];
         assert(this->verify_triangle_neighbors(m_triangles[facet_idx], neighbors));
         this->get_seed_fill_contour_recursive(facet_idx, neighbors, neighbors, edges_out);
@@ -1936,7 +2089,71 @@ void TriangleSelector::get_seed_fill_contour_recursive(const int facet_idx, cons
     }
 }
 
-TriangleSelector::TriangleSplittingData TriangleSelector::serialize() const {
+void TriangleSelector::acknowledge_model_paint(uint64_t revision)
+{
+    m_model_paint_changed = false;
+    m_annotation_revision = revision;
+    m_dirty_model_pages.reset();
+}
+
+TriangleSelector::TriangleSplittingData TriangleSelector::serialize_for_model(const TriangleSplittingData &previous, uint64_t revision)
+{
+    const bool can_reuse = m_annotation_revision == revision && m_page_states.size() == m_possible_paint_pages.size();
+    m_page_states.resize(m_possible_paint_pages.size());
+    return serialize_impl(can_reuse ? &previous : nullptr, &m_page_states);
+}
+
+TriangleSelector::TriangleSplittingData TriangleSelector::serialize() const
+{
+    return serialize_impl(nullptr, nullptr);
+}
+
+TriangleSelector::TriangleSplittingData TriangleSelector::serialize_page(size_t page) const
+{
+    assert(page < m_possible_paint_pages.size());
+    return serialize_impl(nullptr, nullptr, page);
+}
+
+void TriangleSelector::restore_page(size_t page, const TriangleSplittingData &data, EnforcerBlockerType max_state)
+{
+    assert(page < m_possible_paint_pages.size());
+    seed_fill_unselect_all_triangles();
+    const auto current = serialize_page(page);
+    const auto &old_map = current.triangles_to_split;
+    const auto &new_map = data.triangles_to_split;
+    TriangleSplittingData changed;
+    auto bit_end = [](const TriangleSplittingData &source, size_t i) {
+        return i + 1 == source.triangles_to_split.size() ? int(source.bitstream.size())
+            : source.triangles_to_split[i + 1].bitstream_start_idx;
+    };
+    size_t old_idx = 0, new_idx = 0;
+    while (old_idx < old_map.size() || new_idx < new_map.size()) {
+        const int old_root = old_idx < old_map.size() ? old_map[old_idx].triangle_idx : INT_MAX;
+        const int new_root = new_idx < new_map.size() ? new_map[new_idx].triangle_idx : INT_MAX;
+        const int root = std::min(old_root, new_root);
+        const int old_start = root == old_root ? old_map[old_idx].bitstream_start_idx : 0;
+        const int new_start = root == new_root ? new_map[new_idx].bitstream_start_idx : 0;
+        const int old_end = root == old_root ? bit_end(current, old_idx++) : 0;
+        const int new_end = root == new_root ? bit_end(data, new_idx++) : 0;
+        if (old_end - old_start == new_end - new_start &&
+            std::equal(current.bitstream.begin() + old_start, current.bitstream.begin() + old_end, data.bitstream.begin() + new_start))
+            continue;
+        assert(size_t(root) / paint_page_size == page);
+        if (root == old_root) {
+            undivide_triangle(root);
+            m_triangles[root].set_state(EnforcerBlockerType::NONE);
+            mark_paint_changed(root);
+        }
+        if (root == new_root) {
+            changed.triangles_to_split.emplace_back(root, int(changed.bitstream.size()));
+            changed.bitstream.insert(changed.bitstream.end(), data.bitstream.begin() + new_start, data.bitstream.begin() + new_end);
+        }
+    }
+    if (!changed.triangles_to_split.empty())
+        deserialize(changed, false, max_state);
+}
+
+TriangleSelector::TriangleSplittingData TriangleSelector::serialize_impl(const TriangleSplittingData *previous, std::vector<uint64_t> *page_states, size_t only_page) const {
     // Each original triangle of the mesh is assigned a number encoding its state
     // or how it is split. Each triangle is encoded by 4 bits (xxyy) or 8 bits (zzzzxxyy):
     // leaf triangle: xx = EnforcerBlockerType (Only values 0, 1, and 2. Value 3 is used as an indicator for additional 4 bits.), yy = 0
@@ -1953,6 +2170,7 @@ TriangleSelector::TriangleSplittingData TriangleSelector::serialize() const {
     struct Serializer {
         const TriangleSelector* triangle_selector;
         TriangleSplittingData data;
+        uint64_t states = 0;
 
         void serialize(int facet_idx) {
             const Triangle& tr = triangle_selector->m_triangles[facet_idx];
@@ -1979,8 +2197,9 @@ TriangleSelector::TriangleSplittingData TriangleSelector::serialize() const {
             } else {
                 // In case this is leaf, we better save information about its state.
                 int n = int(tr.get_state());
-                if (n <= static_cast<size_t>(EnforcerBlockerType::ExtruderMax))
-                    data.used_states[n] = true;
+                static_assert(int(EnforcerBlockerType::ExtruderMax) < 64);
+                if (n <= int(EnforcerBlockerType::ExtruderMax))
+                    states |= uint64_t(1) << n;
 
                 if (n >= 3) {
                     assert(n <= int(EnforcerBlockerType::ExtruderMax));
@@ -2010,19 +2229,58 @@ TriangleSelector::TriangleSplittingData TriangleSelector::serialize() const {
         }
     } out { this };
 
-    out.data.triangles_to_split.reserve(m_orig_size_indices);
-    for (int i=0; i<m_orig_size_indices; ++i)
-        if (const Triangle& tr = m_triangles[i]; tr.is_split() || tr.get_state() != EnforcerBlockerType::NONE) {
-            // Store index of the first bit assigned to ith triangle.
-            out.data.triangles_to_split.emplace_back(i, int(out.data.bitstream.size()));
-            // out the triangle bits.
-            out.serialize(i);
+    // A full-surface fill can grow from a tiny stroke to millions of encoded
+    // originals in one commit. Reserve the dense result on that path only.
+    if (only_page == FacetMask::npos && !m_triangles.empty() && !paint_region() && m_has_preview && m_preview_roots.all() &&
+        !m_triangles.front().is_split() && m_triangles.front().get_state() != EnforcerBlockerType::NONE) {
+        const size_t count = size_t(m_orig_size_indices);
+        const int state = int(m_triangles.front().get_state());
+        out.data.triangles_to_split.reserve(count);
+        out.data.bitstream.reserve(count * (state < 3 ? 4 : state < 18 ? 8 : 12));
+    } else if (previous) {
+        out.data.triangles_to_split.reserve(previous->triangles_to_split.size());
+        out.data.bitstream.reserve(previous->bitstream.size());
+    }
+    uint64_t used = 0;
+    for (auto page = only_page == FacetMask::npos ? m_possible_paint_pages.find_first() : only_page;
+         page != FacetMask::npos; page = only_page == FacetMask::npos ? m_possible_paint_pages.find_next(page) : FacetMask::npos) {
+        const int begin = int(page) * paint_page_size;
+        const int end = begin + std::min(paint_page_size, m_orig_size_indices - begin);
+        if (previous && !m_dirty_model_pages.test(page)) {
+            const auto &map = previous->triangles_to_split;
+            auto before = [](const TriangleBitStreamMapping &entry, int face) { return entry.triangle_idx < face; };
+            const auto first = std::lower_bound(map.begin(), map.end(), begin, before);
+            const auto last = std::lower_bound(first, map.end(), end, before);
+            if (first != last) {
+                const int bit_end = last == map.end() ? int(previous->bitstream.size()) : last->bitstream_start_idx;
+                const int delta = int(out.data.bitstream.size()) - first->bitstream_start_idx;
+                out.data.bitstream.insert(out.data.bitstream.end(), previous->bitstream.begin() + first->bitstream_start_idx,
+                                          previous->bitstream.begin() + bit_end);
+                for (auto it = first; it != last; ++it)
+                    out.data.triangles_to_split.emplace_back(it->triangle_idx, it->bitstream_start_idx + delta);
+            }
+            used |= (*page_states)[page];
+            continue;
         }
+        out.states = 0;
+        for (int i = begin; i < end; ++i)
+            if (const Triangle& tr = m_triangles[i]; tr.is_split() || tr.get_state() != EnforcerBlockerType::NONE) {
+                // Store index of the first bit assigned to ith triangle.
+                out.data.triangles_to_split.emplace_back(i, int(out.data.bitstream.size()));
+                // out the triangle bits.
+                out.serialize(i);
+            }
+        used |= out.states;
+        if (page_states)
+            (*page_states)[page] = out.states;
+    }
+    for (size_t i = 0; i < out.data.used_states.size(); ++i)
+        out.data.used_states[i] = (used >> i) & 1;
 
     // May be stored onto Undo / Redo stack, thus conserve memory.
     out.data.triangles_to_split.shrink_to_fit();
     out.data.bitstream.shrink_to_fit();
-    return out.data;
+    return std::move(out.data);
 }
 
 // A split code keeps the split side (one split) or the kept side (two splits) in its upper two
@@ -2041,7 +2299,7 @@ void TriangleSelector::deserialize(const TriangleSplittingData &data,
     if (needs_reset)
         reset(); // dump any current state
     for (auto [triangle_id, ibit] : data.triangles_to_split) {
-        if (triangle_id >= int(m_triangles.size())) {
+        if (triangle_id < 0 || triangle_id >= m_orig_size_indices) {
             BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << "array bound:error:triangle_id >= int(m_triangles.size())";
             return;
         }
@@ -2066,6 +2324,7 @@ void TriangleSelector::deserialize(const TriangleSplittingData &data,
 
     for (auto [triangle_id, ibit] : data.triangles_to_split) {
         assert(triangle_id < int(m_triangles.size()));
+        mark_paint_changed(m_triangles[triangle_id].source_triangle);
         // Set when the bitstream runs out or holds an impossible split before this triangle's tree is complete.
         bool corrupt = false;
         auto next_nibble = [&data, &ibit = ibit, &corrupt]() {
@@ -2274,11 +2533,35 @@ bool TriangleSelector::has_facets(const TriangleSplittingData &data, const Enfor
     return false;
 }
 
+void TriangleSelector::mark_paint_changed(int original)
+{
+    m_contour_changed |= m_has_preview;
+    if (!editable_original(original))
+        m_locked_geometry_changed = true;
+    const size_t page = size_t(original) / paint_page_size;
+    m_possible_paint_pages.set(page);
+    m_dirty_model_pages.set(page);
+    m_dirty_paint_pages.set(size_t(original) / render_page_size);
+    m_dirty_render_tiles.set(size_t(original) / render_tile_size);
+    m_model_paint_changed = true;
+}
+
+void TriangleSelector::preview_leaf(Triangle &triangle)
+{
+    triangle.select_by_seed_fill();
+    m_has_preview = m_contour_changed = true;
+    m_preview_roots.set(triangle.source_triangle);
+}
+
 void TriangleSelector::seed_fill_unselect_all_triangles()
 {
-    for (Triangle &triangle : m_triangles)
-        if (!triangle.is_split())
-            triangle.unselect_by_seed_fill();
+    if (!m_has_preview)
+        return;
+    m_has_preview = false;
+    m_contour_changed = true;
+    for (auto root = m_preview_roots.find_first(); root != FacetMask::npos; root = m_preview_roots.find_next(root))
+        visit_leaves(int(root), [](Triangle &triangle) { triangle.unselect_by_seed_fill(); });
+    m_preview_roots.reset();
 }
 
 void TriangleSelector::shift_states_above(EnforcerBlockerType threshold, int delta)
@@ -2289,23 +2572,43 @@ void TriangleSelector::shift_states_above(EnforcerBlockerType threshold, int del
         EnforcerBlockerType s = triangle.get_state();
         if (s >= threshold && s != EnforcerBlockerType::NONE) {
             int new_val = (int)s + delta;
-            if (new_val >= 0)
+            if (new_val >= 0) {
+                mark_paint_changed(triangle.source_triangle);
                 triangle.set_state(EnforcerBlockerType(new_val));
+            }
         }
     }
 }
 
 void TriangleSelector::seed_fill_apply_on_triangles(EnforcerBlockerType new_state)
 {
-    for (Triangle &triangle : m_triangles)
-        if (!triangle.is_split() && triangle.is_selected_by_seed_fill())
-            triangle.set_state(new_state);
-
-    for (Triangle &triangle : m_triangles)
-        if (triangle.is_split() && triangle.valid()) {
-            size_t facet_idx = &triangle - &m_triangles.front();
-            remove_useless_children(int(facet_idx));
+    int marked_tile = -1;
+    auto apply = [&](int root) {
+        if (!editable_original(root))
+            return;
+        bool changed = false;
+        visit_leaves(root, [&](Triangle &tr) {
+            if (tr.is_selected_by_seed_fill() && tr.get_state() != new_state) {
+                tr.set_state(new_state);
+                changed = true;
+            }
+        });
+        if (m_triangles[root].is_split()) {
+            remove_useless_children(root);
+            changed = true;
         }
+        if (changed && root / render_tile_size != marked_tile) {
+            mark_paint_changed(root);
+            marked_tile = root / render_tile_size;
+        }
+    };
+    if (!paint_region() && m_has_preview && m_preview_roots.all()) {
+        for (int root = 0; root < m_orig_size_indices; ++root)
+            apply(root);
+    } else {
+        for (auto root = m_preview_roots.find_first(); root != FacetMask::npos; root = m_preview_roots.find_next(root))
+            apply(int(root));
+    }
 }
 
 TriangleSelector::Cursor::Cursor(const Vec3f &source_, float radius_world, const Transform3d &trafo_, const ClippingPlane &clipping_plane_)

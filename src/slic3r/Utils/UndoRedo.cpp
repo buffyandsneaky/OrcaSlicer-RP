@@ -128,6 +128,9 @@ public:
 
 	// Estimated size in memory, to be used to drop least recently used snapshots.
 	virtual size_t memsize() const = 0;
+    // Identical backing records prove two snapshots have exactly the same state.
+    // Immutable child references are already part of their owner's serialized record.
+    virtual const char *mutable_record(size_t) const { return nullptr; }
 
 #ifdef SLIC3R_UNDOREDO_DEBUG
 	// Human readable debug information.
@@ -487,7 +490,15 @@ public:
 		}
 	}
 
-	std::string load(size_t timestamp) const {
+	const char *mutable_record(size_t timestamp) const override {
+        auto it = std::upper_bound(m_history.begin(), m_history.end(), timestamp,
+            [](size_t time, const MutableHistoryInterval &record) { return time < record.begin(); });
+        if (it == m_history.begin()) return nullptr;
+        --it;
+        return timestamp < it->end() ? it->data() : nullptr;
+    }
+
+    std::string load(size_t timestamp) const {
 		assert(! m_history.empty());
 		auto it = std::lower_bound(m_history.begin(), m_history.end(), MutableHistoryInterval(timestamp, timestamp));
 		if (it == m_history.end() || it->begin() > timestamp) {
@@ -591,6 +602,7 @@ public:
 	void take_snapshot(const std::string& snapshot_name, const Slic3r::Model& model, const Slic3r::GUI::Selection& selection, const Slic3r::GUI::GLGizmosManager& gizmos, const Slic3r::GUI::PartPlateList& plate_list, const SnapshotData& snapshot_data);
     void take_snapshot(const std::string& snapshot_name, const Slic3r::Model& model, const Slic3r::GUI::Selection& selection, const Slic3r::GUI::GLGizmosManager& gizmos, const SnapshotData &snapshot_data);
     void reduce_noisy_snapshots(const std::string& new_name);
+    std::vector<size_t> restored_paint_objects;
     void load_snapshot(size_t timestamp, Slic3r::Model& model, Slic3r::GUI::GLGizmosManager& gizmos, Slic3r::GUI::PartPlateList& plate_list);
 
 	bool has_undo_snapshot() const;
@@ -853,6 +865,10 @@ template<typename T> ObjectID StackImpl::save_mutable_object(const T &object)
 		// If the timestamp returned is non zero, then it is considered reliable.
 		// The caller is supposed to serialize the timestamp first.
 		uint64_t timestamp = object.timestamp();
+        // The archive extends the history interval of each referenced immutable
+        // page even when the annotation's own timestamp is unchanged.
+        if constexpr (std::is_same_v<T, FacetsAnnotation>)
+            if (object.paint_revision()) timestamp = 0;
 		if (timestamp > 0)
 			needs_to_save = ! object_history->try_save_timestamp(m_active_snapshot_time, m_current_time, timestamp);
 	}
@@ -1014,6 +1030,45 @@ void StackImpl::load_snapshot(size_t timestamp, Slic3r::Model& model, Slic3r::GU
 	if (it_snapshot == m_snapshots.end() || it_snapshot->timestamp != timestamp)
 		throw Slic3r::RuntimeError((boost::format("Snapshot with timestamp %1% does not exist") % timestamp).str());
 
+    restored_paint_objects.clear();
+    // An adjacent paint-only jump can retain the live mesh, region, GL buffers
+    // and plate objects. Check every mutable archive record before changing any.
+    const size_t source = std::min(m_active_snapshot_time, m_snapshots.back().timestamp);
+    auto from = std::lower_bound(m_snapshots.begin(), m_snapshots.end(), Snapshot(source));
+    if (gizmos.get_current_type() == GUI::GLGizmosManager::MmSegmentation && from != m_snapshots.end() &&
+        std::abs(std::distance(from, it_snapshot)) == 1 &&
+        std::min(from, it_snapshot)->snapshot_data.snapshot_type == SnapshotType::GizmoAction &&
+        from->model_id == it_snapshot->model_id && from->model_id == model.id().id) {
+        std::map<ObjectID, std::pair<size_t, FacetsAnnotation *>> paint;
+        for (size_t i = 0; i < model.objects.size(); ++i)
+            for (auto *vol : model.objects[i]->volumes)
+                if (vol->mmu_segmentation_facets.paint_revision())
+                    paint.emplace(vol->mmu_segmentation_facets.id(), std::make_pair(i, &vol->mmu_segmentation_facets));
+        std::vector<FacetsAnnotation *> changes;
+        bool paint_only = true;
+        for (const auto &entry : m_objects) {
+            const char *before = entry.second->mutable_record(source);
+            const char *after = entry.second->mutable_record(timestamp);
+            if (before == after) continue;
+            auto found = paint.find(entry.first);
+            if (!before || !after || found == paint.end()) {
+                paint_only = false;
+                break;
+            }
+            changes.push_back(found->second.second);
+            restored_paint_objects.push_back(found->second.first);
+        }
+        if (paint_only && !changes.empty()) {
+            m_active_snapshot_time = timestamp;
+            for (auto *annotation : changes)
+                load_mutable_object(annotation->id(), *annotation);
+            std::sort(restored_paint_objects.begin(), restored_paint_objects.end());
+            restored_paint_objects.erase(std::unique(restored_paint_objects.begin(), restored_paint_objects.end()),
+                                         restored_paint_objects.end());
+            return;
+        }
+        restored_paint_objects.clear();
+    }
 	m_active_snapshot_time = timestamp;
 	// BBS: reuse objects for backup, objects should clear children before load them
 	model.collect_reusable_objects(m_reusable_objects);
@@ -1372,6 +1427,7 @@ bool Stack::empty() const { return pimpl->empty(); }
 
 void Stack::set_memory_limit(size_t memsize) { pimpl->set_memory_limit(memsize); }
 size_t Stack::get_memory_limit() const { return pimpl->get_memory_limit(); }
+const std::vector<size_t> &Stack::restored_paint_objects() const { return pimpl->restored_paint_objects; }
 size_t Stack::memsize() const { return pimpl->memsize(); }
 void Stack::release_least_recently_used() { pimpl->release_least_recently_used(); }
 void Stack::take_snapshot(const std::string& snapshot_name, const Slic3r::Model& model, const Slic3r::GUI::Selection& selection, const Slic3r::GUI::GLGizmosManager& gizmos, const SnapshotData &snapshot_data)

@@ -2169,7 +2169,7 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
 
             std::array<bool, static_cast<size_t>(EnforcerBlockerType::ExtruderMax) + 1> used_facet_states{};
             for (const ModelVolume *volume : volumes) {
-                const std::vector<bool> &volume_used_facet_states = volume->mmu_segmentation_facets.get_data().used_states;
+                const std::vector<bool> &volume_used_facet_states = volume->mmu_segmentation_facets.used_states();
 
                 // Paint data saved before the painted state range was extended deserializes a
                 // shorter used_states vector, so merge over the common prefix.

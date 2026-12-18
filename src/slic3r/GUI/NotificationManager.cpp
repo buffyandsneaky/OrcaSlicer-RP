@@ -3273,6 +3273,18 @@ void NotificationManager::render_notifications(GLCanvas3D &canvas, float overlay
 	m_last_render = GLCanvas3D::timestamp_now();
 }
 
+float NotificationManager::visible_stack_height() const
+{
+    float height = 0.f;
+    for (const auto &notification : m_pop_notifications) {
+        const auto state = notification->get_state();
+        if (state != PopNotification::EState::Hidden && state != PopNotification::EState::Finished &&
+            state != PopNotification::EState::ClosePending)
+            height = std::max(height, notification->get_top());
+    }
+    return height;
+}
+
 bool NotificationManager::update_notifications(GLCanvas3D& canvas)
 {
 	// no update if not top window

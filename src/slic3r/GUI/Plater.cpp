@@ -1,4 +1,8 @@
+#include "slic3r/GUI/PaintTrace.hpp"
+#include "Gizmos/GLGizmoMmuSegmentation.hpp"
 #include "Plater.hpp"
+#include "RegionalPaintingVersion.hpp"
+#include "BuildCommit.hpp"
 #include "LazyPage.hpp"
 #include "../Utils/NetworkAgent.hpp"
 #include "IPrinterAgent.hpp"
@@ -8633,6 +8637,7 @@ Plater::priv::~priv()
 
 void Plater::priv::update(unsigned int flags)
 {
+    PaintTrace trace("plater_update");
     // the following line, when enabled, causes flickering on NVIDIA graphics cards
 //    wxWindowUpdateLocker freeze_guard(q);
 #ifdef SUPPORT_AUTOCENTER
@@ -15129,6 +15134,15 @@ wxString Plater::priv::get_project_name()
     return m_project_name;
 }
 
+#ifndef __APPLE__
+static void set_painting_window_title(const wxString &project)
+{
+    const wxString build = "RP v" ORCA_RP_VERSION " (" + wxString::FromUTF8(build_commit_label) + ")";
+    wxGetApp().mainframe->SetTitle(project + " - OrcaSlicer " + build + " Experimental");
+    wxGetApp().mainframe->topbar()->SetTitle(build + "  |  " + project);
+}
+#endif
+
 //BBS
 void Plater::priv::set_project_name(const wxString& project_name)
 {
@@ -15140,8 +15154,7 @@ void Plater::priv::set_project_name(const wxString& project_name)
     if (!m_project_name.IsEmpty())
         wxGetApp().mainframe->update_title_colour_after_set_title();
 #else
-    wxGetApp().mainframe->SetTitle(m_project_name + " - OrcaSlicer");
-    wxGetApp().mainframe->topbar()->SetTitle(m_project_name);
+    set_painting_window_title(m_project_name);
 #endif
 }
 
@@ -15160,8 +15173,7 @@ void Plater::priv::update_title_dirty_status()
     wxGetApp().mainframe->SetTitle(title);
     wxGetApp().mainframe->update_title_colour_after_set_title();
 #else
-    wxGetApp().mainframe->SetTitle(title + " - OrcaSlicer");
-    wxGetApp().mainframe->topbar()->SetTitle(title);
+    set_painting_window_title(title);
 #endif    
 }
 
@@ -15960,6 +15972,7 @@ int Plater::priv::get_active_snapshot_index()
 
 void Plater::priv::take_snapshot(const std::string& snapshot_name, const UndoRedo::SnapshotType snapshot_type)
 {
+    PaintTrace trace("snapshot");
     // A suppressed snapshot is still an edit.
     ++project_revision;
     if (m_prevent_snapshots > 0)
@@ -16108,6 +16121,7 @@ bool Plater::priv::up_to_date(bool saved, bool backup)
 
 void Plater::priv::undo_redo_to(std::vector<UndoRedo::Snapshot>::const_iterator it_snapshot)
 {
+    PaintTrace trace("undo_load");
     ++project_revision;
     // Make sure that no updating function calls take_snapshot until we are done.
     SuppressSnapshots snapshot_supressor(q);
@@ -16175,6 +16189,24 @@ void Plater::priv::undo_redo_to(std::vector<UndoRedo::Snapshot>::const_iterator 
     if (it_snapshot->timestamp < this->undo_redo_stack().active_snapshot_time() ?
         this->undo_redo_stack().undo(model, get_current_canvas3D()->get_canvas_type() == GLCanvas3D::CanvasAssembleView ? assemble_view->get_canvas3d()->get_selection() : this->view3D->get_canvas3d()->get_selection(), get_current_canvas3D()->get_canvas_type() == GLCanvas3D::CanvasAssembleView ? assemble_view->get_canvas3d()->get_gizmos_manager() : this->view3D->get_canvas3d()->get_gizmos_manager(), this->partplate_list, top_snapshot_data, it_snapshot->timestamp) :
         this->undo_redo_stack().redo(model, get_current_canvas3D()->get_canvas_type() == GLCanvas3D::CanvasAssembleView ? assemble_view->get_canvas3d()->get_gizmos_manager() : this->view3D->get_canvas3d()->get_gizmos_manager(), this->partplate_list, it_snapshot->timestamp)) {
+        const auto &paint_objects = undo_redo_stack().restored_paint_objects();
+        if (!paint_objects.empty()) {
+            PaintTrace paint_restore("undo_paint_pages");
+            auto *canvas = get_current_canvas3D();
+            auto *painter = static_cast<GLGizmoMmuSegmentation *>(canvas->get_gizmos_manager().get_current());
+            painter->refresh_paint_history();
+            for (size_t index : paint_objects) {
+                partplate_list.invalidate_painted_object(int(index), model.objects[index]->instances.size());
+                wxGetApp().obj_list()->update_info_items(index);
+            }
+            if (!painter->defer_paint_validation())
+                canvas->post_event(SimpleEvent(EVT_GLCANVAS_SCHEDULE_BACKGROUND_PROCESS));
+            canvas->set_as_dirty();
+            undo_redo_stack().release_least_recently_used();
+            dirty_state.update_from_undo_redo_stack(m_undo_redo_stack_main.project_modified());
+            update_title_dirty_status();
+            return;
+        }
         this->partplate_list.remap_custom_gcodes(plate_ids_before);
         if (printer_technology_changed) {
             // Switch to the other printer technology. Switch to the last printer active for that particular technology.
@@ -16253,6 +16285,7 @@ void Plater::priv::undo_redo_to(std::vector<UndoRedo::Snapshot>::const_iterator 
 
 void Plater::priv::update_after_undo_redo(const UndoRedo::Snapshot& snapshot, bool /* temp_snapshot_was_taken */)
 {
+    PaintTrace trace("undo_rebuild");
     get_current_canvas3D()->get_canvas_type() == GLCanvas3D::CanvasAssembleView ? assemble_view->get_canvas3d()->get_selection().clear() : this->view3D->get_canvas3d()->get_selection().clear();
     // Update volumes from the deserializd model, always stop / update the background processing (for both the SLA and FFF technologies).
     this->update((unsigned int)UpdateParams::FORCE_BACKGROUND_PROCESSING_UPDATE | (unsigned int)UpdateParams::POSTPONE_VALIDATION_ERROR_MESSAGE);

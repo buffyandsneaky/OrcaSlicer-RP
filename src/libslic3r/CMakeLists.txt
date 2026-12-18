@@ -377,6 +377,7 @@ set(lisbslic3r_sources
     miniz_extension.hpp
     ModelArrange.cpp
     ModelArrange.hpp
+    PaintedSurface.hpp
     Model.cpp
     Model.hpp
     MTUtils.hpp
@@ -570,6 +571,7 @@ set(lisbslic3r_sources
     TriangleMeshSlicer.cpp
     TriangleMeshSlicer.hpp
     TriangleSelector.cpp
+    PaintRegionSelection.hpp
     TriangleSelector.hpp
     TriangleSetSampling.cpp
     TriangleSetSampling.hpp

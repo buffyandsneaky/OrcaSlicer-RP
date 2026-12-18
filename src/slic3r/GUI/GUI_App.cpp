@@ -2808,6 +2808,16 @@ void GUI_App::init_app_config()
         m_datadir_redefined = true;
     }
 
+#ifdef _WIN32
+    // Direct launches of a portable extraction should isolate embedded browser
+    // data as well as slicer profiles. Respect an explicit host override.
+    const wxFileName executable(wxStandardPaths::Get().GetExecutablePath());
+    wxString webview_profile;
+    if (wxDirExists(executable.GetPathWithSep() + "data_dir") &&
+        !wxGetEnv("WEBVIEW2_USER_DATA_FOLDER", &webview_profile))
+        wxSetEnv("WEBVIEW2_USER_DATA_FOLDER", wxString::FromUTF8(data_dir().c_str()) + "\\webview2");
+#endif
+
     // start log here
     std::time_t       t        = std::time(0);
     std::tm *         now_time = std::localtime(&t);

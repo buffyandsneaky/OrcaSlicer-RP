@@ -446,14 +446,41 @@ void MeshRaycaster::line_from_mouse_pos(const Vec2d& mouse_pos, const Transform3
 
 bool MeshRaycaster::unproject_on_mesh(const Vec2d& mouse_pos, const Transform3d& trafo, const Camera& camera,
                                       Vec3f& position, Vec3f& normal, const ClippingPlane* clipping_plane,
-                                      size_t* facet_idx, bool sinking_limit) const
+                                      size_t* facet_idx, bool sinking_limit, const boost::dynamic_bitset<std::uint64_t> *paint_region, bool hide_outside_region) const
 {
     Vec3d point;
     Vec3d direction;
     CameraUtils::ray_from_screen_pos(camera, mouse_pos, point, direction);
+    return hit_from_world_ray(point, direction, trafo, position, normal, clipping_plane,
+                              facet_idx, sinking_limit, paint_region, hide_outside_region);
+}
+
+bool MeshRaycaster::hit_from_world_ray(Vec3d point, Vec3d direction, const Transform3d &trafo,
+                                       Vec3f &position, Vec3f &normal, const ClippingPlane *clipping_plane,
+                                       size_t *facet_idx, bool sinking_limit,
+                                       const boost::dynamic_bitset<std::uint64_t> *paint_region, bool hide_outside_region) const
+{
     Transform3d inv = trafo.inverse();
     point     = inv*point;
     direction = inv.linear()*direction;
+
+    if (paint_region) {
+        const auto hit = m_emesh.query_paint_surface(point, direction, std::numeric_limits<double>::infinity(),
+            [&](size_t face, const Vec3d &local) {
+                if (hide_outside_region && (face >= paint_region->size() || !paint_region->test(face)))
+                    return false;
+                const Vec3d world = trafo * local;
+                return (!sinking_limit || world.z() >= SINKING_Z_THRESHOLD) &&
+                       (!clipping_plane || !clipping_plane->is_point_clipped(world));
+            });
+        if (!hit.is_hit())
+            return false;
+        position = hit.position().cast<float>();
+        normal = hit.normal().cast<float>();
+        if (facet_idx)
+            *facet_idx = hit.face();
+        return true;
+    }
 
     std::vector<AABBMesh::hit_result> hits = m_emesh.query_ray_hits(point, direction);
 

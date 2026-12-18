@@ -1048,6 +1048,7 @@ public:
 
     //notify instance's update, need to refresh the instance in plates
     int notify_instance_update(int obj_id, int instance_id, bool is_new = false);
+    void invalidate_painted_object(int object_index, size_t instance_count);
 
     //notify instance is removed
     int notify_instance_removed(int obj_id, int instance_id);

@@ -1,3 +1,4 @@
+#include "slic3r/GUI/PaintTrace.hpp"
 #include "libslic3r/libslic3r.h"
 #include "slic3r/GUI/SyntheticInput.hpp"
 #include "slic3r/GUI/ToolbarLayout.hpp"
@@ -3150,6 +3151,7 @@ bool GLCanvas3D::make_current_for_postinit() {
 // Redraws the scene and presents it.
 void GLCanvas3D::render(bool only_init)
 {
+    PaintTrace trace("frame");
     m_presented_signature.reset();
     _render_frame(true, only_init);
 }
@@ -3504,7 +3506,9 @@ void GLCanvas3D::_render_frame(bool scene_dirty, bool only_init)
     // belongs to: on Mesa/X11 that is a fatal BadMatch, not the no-op it is on other platforms. Draws
     // already issued before this point cannot be redirected - only this swap is protected.
     if (m_canvas->IsShownOnScreen() && _set_current()) {
+        PaintTrace presentation("swap_buffers");
         m_canvas->SwapBuffers();
+        presentation.next("after_swap");
         ++m_presented_frames;
         m_frame_profiler.mark("swap");
         if (!overlay_tick)
@@ -5700,7 +5704,12 @@ void GLCanvas3D::on_mouse(wxMouseEvent& evt)
     if (! evt.Entering() && ! evt.Leaving() && m_mouse.position.x() == -1.0) {
         // Workaround for SPE-832: There seems to be a mouse event sent to the window before evt.Entering()
         m_mouse.position = pos.cast<double>();
-        render();
+        // Color Painting raycasts the event coordinates itself. Drawing here
+        // presents the previous paint state and blocks the incoming press.
+        if (m_gizmos.get_current_type() == GLGizmosManager::MmSegmentation)
+            set_as_dirty();
+        else
+            render();
 #ifdef SLIC3R_DEBUG_MOUSE_EVENTS
 		printf((format_mouse_event_debug_message(evt) + " - OnEnter workaround\n").c_str());
 #endif /* SLIC3R_DEBUG_MOUSE_EVENTS */
@@ -5821,9 +5830,12 @@ void GLCanvas3D::on_mouse(wxMouseEvent& evt)
         // It should be detection of volume change
         // Not only detection of some modifiers !!!
         if (evt.Dragging()) {
-            if (PartPlate *plate = wxGetApp().plater()->get_partplate_list().get_curr_plate())
-                plate->clear_exclusion_volume_intersections();
             GLGizmosManager::EType c = m_gizmos.get_current_type();
+            // Painting leaves the collision geometry in place. Release still
+            // checks the plate cache key if the object's used nozzles changed.
+            if (c != GLGizmosManager::EType::MmSegmentation)
+                if (PartPlate *plate = wxGetApp().plater()->get_partplate_list().get_curr_plate())
+                    plate->clear_exclusion_volume_intersections();
             if (current_printer_technology() == ptFFF &&
                 (fff_print()->config().print_sequence == PrintSequence::ByObject)) {
                 if (can_sequential_clearance_show_in_gizmo())
@@ -6312,7 +6324,9 @@ void GLCanvas3D::on_mouse(wxMouseEvent& evt)
         {
                 click_plate(m_hover_plate_idxs.front(), false, Vec2d::Zero());
         }
-        else if (evt.RightUp() && !is_layers_editing_enabled()) {
+        // A camera gesture in Color Painting ends here, even over the plate or
+        // below the context-menu drag threshold. Keep the object being painted selected.
+        else if (evt.RightUp() && !is_layers_editing_enabled() && m_gizmos.get_current_type() != GLGizmosManager::MmSegmentation) {
             // forces a frame render to ensure that m_hover_volume_idxs is updated even when the user right clicks while
             // the context menu is already shown
             render();
@@ -10039,6 +10053,12 @@ void GLCanvas3D::_render_below_plate_volumes()
         // this ghost out of the scene.
         if (volume->object_idx() != object_idx || volume->instance_idx() != instance_idx ||
             volume->is_modifier || volume->is_wipe_tower || volume->volume_idx() < 0)
+            continue;
+
+        // A volume wholly above the clipping plane contributes no ghost
+        // pixels. Avoid submitting its entire original mesh on every frame.
+        const auto &bounds = volume->transformed_bounding_box();
+        if (bounds.defined && bounds.min.z() >= 0.)
             continue;
 
         volume->set_render_color();

@@ -1,10 +1,15 @@
+#include "slic3r/GUI/PaintTrace.hpp"
 #include "GLGizmoMmuSegmentation.hpp"
+#include <tbb/parallel_for.h>
+#include <chrono>
+#include "libslic3r/PaintRegionSelection.hpp"
 
 #include "slic3r/GUI/GLCanvas3D.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
 #include "slic3r/GUI/Shortcuts.hpp"
 #include "slic3r/GUI/ImGuiWrapper.hpp"
 #include "slic3r/GUI/Camera.hpp"
+#include "slic3r/GUI/CameraUtils.hpp"
 #include "slic3r/GUI/Plater.hpp"
 #include "slic3r/GUI/BitmapCache.hpp"
 #include "slic3r/GUI/format.hpp"
@@ -13,6 +18,7 @@
 #include "slic3r/GUI/GUI.hpp"
 #include "libslic3r/PresetBundle.hpp"
 #include "libslic3r/Model.hpp"
+#include "libslic3r/Utils.hpp"
 #include "slic3r/Utils/UndoRedo.hpp"
 #include "GLGizmoUtils.hpp"
 
@@ -36,6 +42,9 @@
 #include "slic3r/GUI/Event.hpp"
 #include <memory>
 #include <wx/busycursor.h>
+#include <wx/busyinfo.h>
+#include <wx/glcanvas.h>
+#include <optional>
 #include "libslic3r/Format/bbs_3mf.hpp"
 #include "slic3r/GUI/OpenGLManager.hpp"
 #include "slic3r/GUI/GLShader.hpp"
@@ -72,6 +81,23 @@ void GLGizmoMmuSegmentation::on_opening()
 
 void GLGizmoMmuSegmentation::on_shutdown()
 {
+    cancel_brush_drag();
+    restore_region_view();
+    reset_visible_region();
+    m_automatic = true;
+    m_region.clear();
+    m_previous_region.reset();
+    m_region_enabled = m_selecting = false;
+    m_selected_faces = m_total_faces = 0;
+    m_outside = TriangleSelectorGUI::OutsideRegion::Hide;
+    m_moving_window = m_reveal_region = false;
+    m_screen_region.reset();
+    m_advanced = false;
+    m_selector_sources.clear();
+    m_spatial_object.reset();
+    m_region_tool = RegionTool::Rectangle;
+    m_selection_path.clear();
+    m_rectangle.stop_dragging();
     m_parent.use_slope(false);
     m_parent.toggle_model_objects_visibility(true);
 }
@@ -203,6 +229,8 @@ GLGizmoMmuSegmentation::GLGizmoMmuSegmentation(GLCanvas3D& parent, const std::st
 
 void GLGizmoMmuSegmentation::render_painter_gizmo()
 {
+    commit_brush_drag(false);
+    refresh_visible_region(false);
     const Selection& selection = m_parent.get_selection();
 
     glsafe(::glEnable(GL_BLEND));
@@ -210,9 +238,19 @@ void GLGizmoMmuSegmentation::render_painter_gizmo()
 
     render_triangles(selection);
 
-    m_c->object_clipper()->render_cut();
-    m_c->instances_hider()->render_cut();
-    render_cursor();
+    if (!m_region_enabled || m_automatic || m_selecting || m_outside != TriangleSelectorGUI::OutsideRegion::Hide) {
+        m_c->object_clipper()->render_cut();
+        m_c->instances_hider()->render_cut();
+    }
+    if (!m_selecting && (!m_region_enabled || (m_selected_faces && (!m_automatic || m_visible_ready))))
+    {
+        PaintTrace trace("cursor");
+        render_cursor();
+        if (PaintTrace::enabled()) {
+            const auto mouse = m_parent.get_local_mouse_position();
+            BOOST_LOG_TRIVIAL(info) << "paint_cursor x=" << mouse.x() << " y=" << mouse.y();
+        }
+    }
 
     glsafe(::glDisable(GL_BLEND));
 }
@@ -419,6 +457,12 @@ void GLGizmoMmuSegmentation::on_render_input_window(float x, float y, float bott
     float f_scale = m_parent.get_gizmos_manager().get_layout_scale();
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f, 4.0f * f_scale));
 
+    if (m_parent.get_canvas_type() != GLCanvas3D::ECanvasType::CanvasAssembleView) {
+        const float notices = wxGetApp().plater()->get_notification_manager()->visible_stack_height();
+        if (notices > 0.f)
+            bottom_limit = std::min(bottom_limit, float(m_parent.get_canvas_size().get_height()) - notices - m_imgui->scaled(.5f));
+    }
+    ImGui::SetNextWindowSizeConstraints(ImVec2(0.f, 0.f), ImVec2(FLT_MAX, std::max(120.f, bottom_limit - y)));
     GizmoImguiBegin(get_name(), ImGuiWindowFlags_NoMove | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoTitleBar);
 
     // First calculate width of all the texts that are could possibly be shown. We will decide set the dialog width based on that:
@@ -460,7 +504,11 @@ void GLGizmoMmuSegmentation::on_render_input_window(float x, float y, float bott
 
     const float max_tooltip_width = ImGui::GetFontSize() * 20.0f;
 
+
     m_imgui->text(m_desc.at("filaments"));
+    ImGui::SameLine();
+    GLGizmoUtils::begin_right_aligned_buttons({_L("Done")});
+    const bool done = m_imgui->button(_L("Done"));
 
     size_t n_extruder_colors = std::min((size_t)EnforcerBlockerType::ExtruderMax, m_extruders_colors.size());
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(7.f * scale, 7.f * scale));
@@ -483,9 +531,14 @@ void GLGizmoMmuSegmentation::on_render_input_window(float x, float y, float bott
 
         if (extruder_idx < int(GLGizmoMmuSegmentation::EXTRUDERS_LIMIT) && ImGui::IsItemHovered()) m_imgui->tooltip(wxString::Format(_L("Shortcut Key %d"), extruder_idx + 1), max_tooltip_width);
     }
+    ImGui::Separator();
+    render_region_controls();
+    m_imgui->text(_L("Color painting"));
     // ORCA: Remap filaments section (Border only, Title in border). 
     // Styled as a panel for visual grouping.
-    if (ImGui::TreeNodeEx(m_desc.at("perform_remap").c_str(), ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_FramePadding)){
+    const bool remap_open = ImGui::TreeNodeEx(m_desc.at("perform_remap").c_str(), ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_FramePadding);
+    region_help(_L("Replace existing filament assignments in the editable geometry. The brush filament is selected in the palette above."));
+    if (remap_open) {
         render_filament_remap_ui(window_width, max_tooltip_width, scale);
 
         bool has_mapping = false;
@@ -500,7 +553,7 @@ void GLGizmoMmuSegmentation::on_render_input_window(float x, float y, float bott
 
         // ORCA: Add Remap and Cancel buttons (outside the panel)
         m_imgui->disabled_begin(!has_mapping); // disable when no mapping
-        if (m_imgui->button(m_desc.at("remap"))) {
+        if (m_imgui->button(m_desc.at("remap")) && refresh_visible_region(true)) {
             this->remap_filament_assignments();
             // Reset mapping to identity after apply
             for (size_t i = 0; i < m_extruder_remap.size(); ++i) m_extruder_remap[i] = i;
@@ -646,7 +699,10 @@ void GLGizmoMmuSegmentation::on_render_input_window(float x, float y, float bott
         ImGui::BBLDragFloat("##gap_area_input", &TriangleSelectorPatch::gap_area, 0.05f, 0.0f, 0.0f, "%.2f");
 
         // Apply Gap fill button
-        if (m_imgui->button(m_desc.at("perform"))) {
+        if (m_imgui->button(m_desc.at("perform")) && refresh_visible_region(true)) {
+            std::optional<wxBusyInfo> working;
+            if (m_total_faces >= 100000)
+                working.emplace(_L("Applying gap fill…"), m_parent.get_wxglcanvas());
             Plater::TakeSnapshot snapshot(wxGetApp().plater(), "Gap fill", UndoRedo::SnapshotType::GizmoAction);
 
             for (int i = 0; i < m_triangle_selectors.size(); i++) {
@@ -665,14 +721,14 @@ void GLGizmoMmuSegmentation::on_render_input_window(float x, float y, float bott
 
     ImGui::SameLine();
     m_imgui->disabled_begin(m_c->selection_info()->model_object()->is_mm_painted() == false);
-    if (m_imgui->button(m_desc.at("remove_all"))) {
+    if (m_imgui->button(m_desc.at("remove_all")) && refresh_visible_region(true)) {
         Plater::TakeSnapshot snapshot(wxGetApp().plater(), "Reset selection", UndoRedo::SnapshotType::GizmoAction);
         ModelObject *        mo  = m_c->selection_info()->model_object();
         int                  idx = -1;
         for (ModelVolume *mv : mo->volumes)
             if (mv->is_model_part()) {
                 ++idx;
-                m_triangle_selectors[idx]->reset();
+                m_triangle_selectors[idx]->erase_paint();
                 m_triangle_selectors[idx]->request_update_render_data(true);
             }
 
@@ -681,62 +737,909 @@ void GLGizmoMmuSegmentation::on_render_input_window(float x, float y, float bott
     }
     m_imgui->disabled_end();
 
-    ImGui::SameLine();
-    GLGizmoUtils::begin_right_aligned_buttons({_L("Done")});
-    if (m_imgui->button(_L("Done"))) {
-        m_parent.reset_all_gizmos();
-    }
-
     ImGui::PopStyleVar(1); // ImGuiStyleVar_FramePadding
     GizmoImguiEnd();
 
     // BBS
     ImGuiWrapper::pop_toolbar_style();
+    if (done)
+        m_parent.reset_all_gizmos();
 }
 
 
 void GLGizmoMmuSegmentation::update_model_object()
 {
+    const auto start = std::chrono::steady_clock::now();
     bool updated = false;
+    bool paint_badge_changed = false;
     ModelObject* mo = m_c->selection_info()->model_object();
+    bool stale = false;
     int idx = -1;
     for (ModelVolume* mv : mo->volumes) {
         if (! mv->is_model_part())
             continue;
         ++idx;
-        updated |= mv->mmu_segmentation_facets.set(*m_triangle_selectors[idx].get());
+        auto &selector = *m_triangle_selectors[idx];
+        if (selector.model_paint_changed()) {
+            auto &annotation = mv->mmu_segmentation_facets;
+            if (selector.annotation_revision() != annotation.timestamp()) {
+                stale = true;
+                continue;
+            }
+            PaintTrace trace("annotation_encode");
+            const bool was_empty = annotation.empty();
+            if (annotation.set_paint_pages(selector)) {
+                updated = true;
+                paint_badge_changed |= was_empty != annotation.empty();
+            }
+            selector.acknowledge_model_paint(annotation.timestamp());
+            m_selector_sources[idx].paint = annotation.paint_revision();
+        }
     }
 
     if (updated) {
         const ModelObjectPtrs &mos = wxGetApp().model().objects;
         size_t obj_idx = std::find(mos.begin(), mos.end(), mo) - mos.begin();
-        wxGetApp().obj_list()->update_info_items(obj_idx);
-        wxGetApp().plater()->get_partplate_list().notify_instance_update(obj_idx, 0);
-        m_parent.post_event(SimpleEvent(EVT_GLCANVAS_SCHEDULE_BACKGROUND_PROCESS));
+        PaintTrace trace("object_list_update");
+        if (paint_badge_changed)
+            wxGetApp().obj_list()->update_info_items(obj_idx);
+        trace.next("plate_update");
+        wxGetApp().plater()->get_partplate_list().invalidate_painted_object(int(obj_idx), mo->instances.size());
+        trace.next("notify_backend");
+        // The plate is already invalid and the model contains the committed
+        // stroke. A large object's Print::apply would block input after a
+        // half-second pause. Closing the painter posts FORCE_UPDATE, which
+        // schedules the normal print update for the final revision.
+        if (!defer_paint_validation())
+            m_parent.post_event(SimpleEvent(EVT_GLCANVAS_SCHEDULE_BACKGROUND_PROCESS));
 
         // ORCA: Refresh cache
         this->update_used_filaments();
     }
+    if (stale) update_from_model_object(false);
+    m_publish_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+}
+
+void GLGizmoMmuSegmentation::apply_region()
+{
+    commit_brush_drag(true);
+    invalidate_paint_hit();
+    m_seed_fill_last_mesh_id = -1;
+    const auto *object = m_c->selection_info()->model_object();
+    size_t idx = 0;
+    m_selected_faces = m_total_faces = 0;
+    Region &active = m_automatic ? m_visible_region : m_region;
+    const bool empty_region = std::none_of(active.begin(), active.end(), [](const auto &entry) {
+        return entry.second.faces && entry.second.faces->any();
+    });
+    if (!object)
+        return;
+    for (const auto *volume : object->volumes) {
+        if (!volume->is_model_part())
+            continue;
+        if (idx >= m_triangle_selectors.size())
+            break;
+        auto &selector = *m_triangle_selectors[idx++];
+        m_total_faces += volume->mesh().its.indices.size();
+        std::shared_ptr<const TriangleSelector::FacetMask> faces;
+        if (m_region_enabled) {
+            auto &entry = active[volume->id()];
+            if (!entry.faces || entry.mesh.lock() != volume->mesh_ptr()) {
+                entry = {volume->mesh_ptr(), std::make_shared<TriangleSelector::FacetMask>(volume->mesh().its.indices.size())};
+            }
+            faces = entry.faces;
+            m_selected_faces += faces->count();
+        }
+        const bool reveal = !m_region_enabled || m_automatic || (m_selecting && !m_moving_window) || m_reveal_region || empty_region;
+        const auto outside = reveal ? TriangleSelectorGUI::OutsideRegion::Lock : m_outside;
+        if (faces.get() == selector.paint_region() && outside == selector.outside_region)
+            continue;
+        selector.set_paint_region(std::move(faces));
+        selector.outside_region = outside;
+        selector.request_update_render_data(true);
+    }
+    m_parent.request_extra_frame();
+    m_parent.set_as_dirty();
+}
+
+void GLGizmoMmuSegmentation::queue_brush_drag(const Vec2d &end, bool erase)
+{
+    struct Surface {
+        std::shared_ptr<const MeshRaycaster> tree;
+        Transform3d transform;
+        std::shared_ptr<const TriangleSelector::FacetMask> region;
+        bool hide;
+    };
+    struct Ray { Vec3d origin, direction; };
+
+    const auto &camera = wxGetApp().plater()->get_camera();
+    const auto &trees = m_c->raycaster()->shared_raycasters();
+    const auto transforms = mesh_trafo_matrices();
+    if (trees.size() != transforms.size() || trees.size() != m_triangle_selectors.size())
+        return;
+    std::vector<Surface> surfaces;
+    std::vector<TriangleSelector::ClippingPlane> clips;
+    for (size_t i = 0; i < trees.size(); ++i) {
+        auto &selector = *m_triangle_selectors[i];
+        surfaces.push_back({trees[i], transforms[i], selector.shared_paint_region(),
+                            selector.outside_region == TriangleSelectorGUI::OutsideRegion::Hide});
+        clips.push_back(get_clipping_plane_in_volume_coordinates(transforms[i]));
+    }
+    std::optional<ClippingPlane> clip;
+    if (const auto *plane = m_c->object_clipper()->get_clipping_plane())
+        clip = *plane;
+    const double z_shift = m_c->object_clipper()->get_position() == 0. ? 0. : m_c->selection_info()->get_sla_shift();
+    const bool sinking = m_parent.get_canvas_type() != GLCanvas3D::CanvasAssembleView;
+    const Vec3d eye = camera.get_position();
+    const auto state = erase ? EnforcerBlockerType::NONE : get_left_button_state_type();
+    if (!m_stroke_cancel) m_stroke_cancel = std::make_shared<std::atomic_bool>(false);
+    const Vec2d start = *m_stroke_last;
+    const int samples = std::max(1, int(std::ceil((end - start).norm())));
+    constexpr int batch_size = 128;
+    for (int first = 0; first < samples; first += batch_size) {
+        // At most two outstanding batches. Apply the older work on saturation
+        // so even a fast direction change keeps every sampled segment.
+        if (m_stroke_work.size() >= 2)
+            commit_brush_drag(true, true);
+        std::vector<Ray> rays;
+        int last = std::min(first + batch_size, samples);
+        rays.reserve(last - first + 1);
+        for (int i = first; i <= last; ++i) {
+            Ray ray;
+            CameraUtils::ray_from_screen_pos(camera, start + (end - start) * (double(i) / samples), ray.origin, ray.direction);
+            rays.push_back(ray);
+        }
+        auto intersect = [surfaces, rays = std::move(rays), clip, z_shift, eye, sinking, cancel = m_stroke_cancel] {
+            PaintTrace trace("stroke_intersections");
+            std::vector<StrokeHit> hits;
+            hits.reserve(rays.size());
+            for (const auto &ray : rays) {
+                if (cancel->load(std::memory_order_relaxed)) break;
+                StrokeHit nearest;
+                double distance = std::numeric_limits<double>::infinity();
+                for (size_t i = 0; i < surfaces.size(); ++i) {
+                    const auto &surface = surfaces[i];
+                    Vec3f local, normal;
+                    size_t facet = 0;
+                    if (!surface.tree->hit_from_world_ray(ray.origin, ray.direction, surface.transform, local, normal,
+                            clip ? &*clip : nullptr, &facet, sinking, surface.region.get(), surface.hide))
+                        continue;
+                    const Vec3d world = surface.transform * local.cast<double>();
+                    if (z_shift != 0. && clip && clip->is_point_clipped(world + Vec3d(0., 0., z_shift)))
+                        continue;
+                    const double d = (eye - world).squaredNorm();
+                    if (d < distance) {
+                        distance = d;
+                        const bool editable = !surface.region || (facet < surface.region->size() && surface.region->test(facet));
+                        nearest = {editable ? int(i) : -1, facet, local};
+                    }
+                }
+                hits.push_back(nearest); // Misses split a stroke at clipped and locked surfaces.
+            }
+            return hits;
+        };
+        // Deferred execution is a valid fallback when the runtime cannot
+        // create a worker. Mouse-up is a synchronization point for history.
+        // A few rays take microseconds. Handing those to a worker can miss
+        // the current frame. Keep longer segments asynchronous and ordered.
+        const bool short_segment = last - first <= 8;
+        const auto policy = short_segment ? std::launch::deferred : (std::launch::async | std::launch::deferred);
+        auto result = std::async(policy, std::move(intersect));
+        m_stroke_work.push_back({std::move(result), clips, state, wxGetApp().plater()->project_revision(), m_cursor_type,
+                                 m_cursor_radius, m_triangle_splitting_enabled,
+                                 m_paint_on_overhangs_only ? get_highlight_angle_limit_deg() : 0.f,
+                                 get_tilt_up_direction(), eye, transforms});
+        if (short_segment)
+            commit_brush_drag(false);
+    }
+    if (!m_stroke_work.empty())
+        m_parent.request_extra_frame();
+}
+
+void GLGizmoMmuSegmentation::commit_brush_drag(bool wait, bool only_oldest)
+{
+    while (!m_stroke_work.empty()) {
+        auto &batch = m_stroke_work.front();
+        if (!wait && batch.hits.wait_for(std::chrono::seconds(0)) == std::future_status::timeout) {
+            m_parent.request_extra_frame();
+            return;
+        }
+        PaintTrace sync("stroke_wait");
+        const auto hits = batch.hits.get();
+        sync.next("stroke_commit");
+        if (PaintTrace::enabled())
+            BOOST_LOG_TRIVIAL(info) << "paint_batch depth=" << m_stroke_work.size() << " rays=" << hits.size() << " blocking=" << wait;
+        if (batch.revision == wxGetApp().plater()->project_revision() && is_painting()) {
+            PaintTrace trace("stroke_apply");
+            size_t candidates = 0;
+            double traversal_ms = 0.;
+            for (size_t i = 0; i < hits.size(); ++i) {
+                const auto &hit = hits[i];
+                if (hit.volume < 0) continue;
+                auto &selector = *m_triangle_selectors[hit.volume];
+                const auto &clip = batch.clip[hit.volume];
+                if (batch.cursor == TriangleSelector::CursorType::POINTER) {
+                    selector.bucket_fill_select_triangles(hit.point, int(hit.facet), clip, -1.f, false, true);
+                    selector.seed_fill_apply_on_triangles(batch.state);
+                } else {
+                    const auto &transform = batch.transforms[hit.volume];
+                    const Vec3f eye = (transform.inverse() * batch.eye).cast<float>();
+                    // Consecutive samples on a single original facet lie on the
+                    // same plane. A swept cursor covers the entire segment.
+                    size_t end = i;
+                    while (end + 1 < hits.size() && hits[end + 1].volume == hit.volume &&
+                           hits[end + 1].facet == hit.facet) ++end;
+                    std::unique_ptr<TriangleSelector::Cursor> cursor;
+                    if (end == i && end + 1 < hits.size() && hits[end + 1].volume == hit.volume)
+                        ++end;
+                    if (end == i)
+                        cursor = TriangleSelector::SinglePointCursor::cursor_factory(hit.point, eye, batch.radius, batch.cursor, transform, clip);
+                    else
+                        cursor = TriangleSelector::DoublePointCursor::cursor_factory(hit.point, hits[end].point, eye, batch.radius, batch.cursor, transform, clip);
+                    auto linear = transform;
+                    linear.translation().setZero();
+                    selector.select_patch(int(hit.facet), std::move(cursor), batch.state, linear, batch.split, batch.overhang_angle, batch.tilt);
+                    if (PaintTrace::enabled()) {
+                        candidates += selector.traversal_stats().candidates;
+                        traversal_ms += selector.traversal_stats().ms;
+                    }
+                    if (end > i) i = end - 1;
+                }
+                selector.request_update_render_data(true);
+            }
+            if (PaintTrace::enabled())
+                BOOST_LOG_TRIVIAL(info) << "paint_traversal candidates=" << candidates << " traversal_ms=" << traversal_ms;
+            m_seed_fill_last_mesh_id = -1;
+            m_parent.set_as_dirty();
+        }
+        m_stroke_work.pop_front();
+        if (only_oldest) return;
+    }
+}
+
+void GLGizmoMmuSegmentation::cancel_brush_drag()
+{
+    cancel_open_stroke();
+    if (m_stroke_cancel) m_stroke_cancel->store(true, std::memory_order_relaxed);
+    m_stroke_work.clear();
+    m_stroke_cancel.reset();
+    m_stroke_last.reset();
+}
+
+bool GLGizmoMmuSegmentation::on_mouse(const wxMouseEvent &event)
+{
+    // Dragging in gizmo_event carries no mouse button. Only a left drag belongs
+    // to the color painter; let the canvas use the configured navigation binding.
+    if (event.Dragging() && !event.LeftIsDown())
+        return false;
+    if (event.RightDown() && !event.LeftIsDown())
+        return false;
+    if (event.RightUp() && !m_parent.is_mouse_dragging()) {
+        if (m_selecting && !event.CmdDown())
+            gizmo_event(SLAGizmoEventType::RightDown, Vec2d(event.GetX(), event.GetY()), false, false, false);
+        return true;
+    }
+#ifdef __WXGTK__
+    // GTK can coalesce every motion of a short stroke. Complete its final
+    // segment on a real button release, never on a synthetic end caused by
+    // navigation or by returning to the canvas after losing the release.
+    if (event.LeftUp() && !event.CmdDown() && !m_parent.is_mouse_dragging() && !m_selecting &&
+        is_painting() && m_stroke_last && m_tool_type == ToolType::BRUSH) {
+        const Vec2d end(event.GetX(), event.GetY());
+        if (end != *m_stroke_last)
+            gizmo_event(SLAGizmoEventType::Dragging, end, event.ShiftDown(), event.AltDown(), false);
+    }
+#endif
+    return GLGizmoPainterBase::on_mouse(event);
+}
+
+bool GLGizmoMmuSegmentation::gizmo_event(SLAGizmoEventType action, const Vec2d &mouse, bool shift, bool alt, bool control)
+{
+    // The region tools use pointer gestures. Preserve the normal wheel bindings
+    // (zoom and modifier-assisted brush adjustments) even while a tool is armed.
+    if (action == SLAGizmoEventType::MouseWheelUp || action == SLAGizmoEventType::MouseWheelDown)
+        return GLGizmoPainterBase::gizmo_event(action, mouse, shift, alt, control);
+    if (!m_selecting && action == SLAGizmoEventType::LeftDown) {
+        m_stroke_last.reset();
+        if (!press_hits_visible_surface(mouse))
+            return false;
+        m_stroke_last = mouse;
+    }
+    if (m_region_enabled && m_automatic && !is_painting()) {
+        const bool press = action == SLAGizmoEventType::LeftDown;
+        if ((press || action == SLAGizmoEventType::Moving) && !refresh_visible_region(press))
+            return press;
+    }
+    if (!m_selecting) {
+        if (action == SLAGizmoEventType::Moving && !is_painting())
+            m_stroke_last.reset();
+        // A press on visible locked geometry can enter the editable region later.
+        // A drag that began in empty space stays with the camera until release.
+        const bool regional_press = m_region_enabled && m_stroke_last &&
+            (action == SLAGizmoEventType::LeftDown || action == SLAGizmoEventType::Dragging);
+        if (regional_press && m_selected_faces == 0)
+            return true;
+        if (regional_press && action == SLAGizmoEventType::Dragging && !is_painting())
+            action = SLAGizmoEventType::LeftDown;
+        if (action == SLAGizmoEventType::Dragging && is_painting() && m_stroke_last &&
+            m_total_faces >= 100000 && m_tool_type == ToolType::BRUSH &&
+            m_c->raycaster()->shared_raycasters().size() == m_triangle_selectors.size() &&
+            (m_cursor_type == TriangleSelector::CursorType::POINTER || m_cursor_type == TriangleSelector::CursorType::SPHERE ||
+             m_cursor_type == TriangleSelector::CursorType::CIRCLE)) {
+            queue_brush_drag(mouse, shift);
+            m_stroke_last = mouse;
+            return true;
+        }
+        commit_brush_drag(true);
+        if (action == SLAGizmoEventType::LeftUp || action == SLAGizmoEventType::RightUp) {
+            m_stroke_last.reset();
+            if (is_painting() && std::none_of(m_triangle_selectors.begin(), m_triangle_selectors.end(),
+                    [](const auto &selector) { return selector->model_paint_changed(); })) {
+                cancel_open_stroke();
+                return true;
+            }
+        } else if (action == SLAGizmoEventType::Dragging && m_stroke_last)
+            m_stroke_last = mouse;
+        PaintTrace input(action == SLAGizmoEventType::LeftUp ? "paint_release" : action == SLAGizmoEventType::LeftDown ? "paint_down" : action == SLAGizmoEventType::Dragging ? "paint_drag" : "paint_hover");
+        return GLGizmoPainterBase::gizmo_event(action, mouse, shift, alt, control) || regional_press;
+    }
+    const bool path_tool = m_region_tool == RegionTool::Lasso || m_region_tool == RegionTool::Brush;
+    if (action == SLAGizmoEventType::RightDown) {
+        m_rectangle.stop_dragging();
+        m_selection_path.clear();
+        m_selecting = m_moving_window = false;
+        apply_region();
+    } else if (action == SLAGizmoEventType::LeftDown) {
+        if (m_moving_window && m_screen_region) {
+            const auto &bounds = m_screen_region->bounds;
+            const double grip = 9. * m_parent.get_scale();
+            if ((mouse.array() < bounds.min().array() - grip).any() || (mouse.array() > bounds.max().array() + grip).any()) return true;
+            m_drag_origin = mouse;
+            for (int i = 0; i < 2; ++i)
+                m_resize_edges[i] = std::abs(mouse[i] - bounds.min()[i]) <= grip ? -1 :
+                                    std::abs(mouse[i] - bounds.max()[i]) <= grip ? 1 : 0;
+            m_rectangle.start_dragging(bounds.min(), GLSelectionRectangle::Select);
+            m_rectangle.dragging(bounds.max());
+        } else if (m_region_tool == RegionTool::Box) {
+            m_drag_origin = mouse;
+            m_box_drag_start = m_box_center;
+            m_rectangle.start_dragging(mouse, GLSelectionRectangle::Select);
+        } else if (m_region_tool == RegionTool::Connected || m_region_tool == RegionTool::Rectangle || path_tool) {
+            m_rectangle.start_dragging(mouse, m_region_op == RegionOp::Subtract ? GLSelectionRectangle::Deselect : GLSelectionRectangle::Select);
+            m_selection_path.assign(1, mouse);
+        }
+    } else if (m_rectangle.is_dragging() && (action == SLAGizmoEventType::Dragging || action == SLAGizmoEventType::LeftUp)) {
+        if (m_moving_window && m_screen_region) {
+            Vec2d lo = m_screen_region->bounds.min(), hi = m_screen_region->bounds.max();
+            const Vec2d delta = mouse - m_drag_origin;
+            if (m_resize_edges.isZero()) { lo += delta; hi += delta; }
+            else for (int i = 0; i < 2; ++i) {
+                if (m_resize_edges[i] < 0) lo[i] = std::min(lo[i] + delta[i], hi[i] - 2.);
+                if (m_resize_edges[i] > 0) hi[i] = std::max(hi[i] + delta[i], lo[i] + 2.);
+            }
+            // start_dragging preserves the anchor of an active drag. A moving
+            // window replaces both corners together on each pointer event.
+            m_rectangle.stop_dragging();
+            m_rectangle.start_dragging(lo, GLSelectionRectangle::Select);
+            m_rectangle.dragging(hi);
+        } else if (m_region_tool == RegionTool::Box) {
+            const auto &cam = wxGetApp().plater()->get_camera();
+            const auto &vp = cam.get_viewport();
+            const Matrix4d matrix = cam.get_projection_matrix().matrix() * cam.get_view_matrix().matrix();
+            Vec4d projected = matrix * m_box_drag_start.cast<double>().homogeneous();
+            if (vp[2] > 0 && vp[3] > 0 && projected.w() > 0.) {
+                projected.x() += 2. * projected.w() * (mouse.x()-m_drag_origin.x()) / vp[2];
+                projected.y() -= 2. * projected.w() * (mouse.y()-m_drag_origin.y()) / vp[3];
+                m_box_center = (matrix.inverse()*projected).hnormalized().cast<float>();
+            }
+        } else m_rectangle.dragging(mouse);
+        if (path_tool && (mouse - m_selection_path.back()).squaredNorm() >= 1.)
+            m_selection_path.push_back(mouse);
+        if (action == SLAGizmoEventType::LeftUp) {
+            if (!control) {
+                if (m_region_tool == RegionTool::Box)
+                    select_spatial_region();
+                else if (m_region_tool == RegionTool::Connected)
+                    select_connected(mouse);
+                else if (m_region_tool != RegionTool::Lasso || m_selection_path.size() >= 3)
+                    select_screen_region();
+            }
+            m_rectangle.stop_dragging();
+            m_selection_path.clear();
+            m_moving_window = false;
+            if (m_selecting) {
+                m_selecting = false;
+                apply_region();
+            }
+        }
+    }
+    m_parent.set_as_dirty();
+    return true;
+}
+
+Eigen::AlignedBox2d GLGizmoMmuSegmentation::screen_bounds() const
+{
+    Eigen::AlignedBox2d bounds;
+    if (m_region_tool == RegionTool::Rectangle) {
+        bounds.extend(Vec2d(m_rectangle.get_left(), m_rectangle.get_bottom()));
+        bounds.extend(Vec2d(m_rectangle.get_right(), m_rectangle.get_top()));
+    } else {
+        for (const Vec2d &point : m_selection_path)
+            bounds.extend(point);
+        if (!bounds.isEmpty() && m_region_tool == RegionTool::Brush) {
+            bounds.min().array() -= .5 * m_brush_diameter;
+            bounds.max().array() += .5 * m_brush_diameter;
+        }
+    }
+    return bounds;
+}
+
+void GLGizmoMmuSegmentation::edit_region(MaskEdit mode, const std::function<void(size_t, const ModelVolume &, FacetMask &)> &edit)
+{
+    const auto *object = m_c->selection_info()->model_object();
+    if (!object)
+        return;
+    std::optional<wxBusyInfo> progress;
+    if (m_total_faces >= 100000)
+        progress.emplace(_L("Processing geometry selection…"), m_parent.get_wxglcanvas());
+    const bool move_rectangle = mode == MaskEdit::Combine && m_moving_window && m_screen_region;
+    const Region &base = move_rectangle ? m_screen_region->base : m_region;
+    const auto operation = move_rectangle ? m_screen_region->operation : m_region_op;
+    Region next;
+    size_t idx = 0;
+    for (const auto *volume : object->volumes) {
+        if (!volume->is_model_part())
+            continue;
+        auto faces = std::make_shared<FacetMask>(volume->mesh().its.indices.size());
+        const auto prev = base.find(volume->id());
+        const FacetMask *old = prev != base.end() && prev->second.mesh.lock() == volume->mesh_ptr() ? prev->second.faces.get() : nullptr;
+        if (mode == MaskEdit::Modify && old)
+            *faces = *old;
+        edit(idx++, *volume, *faces);
+        if (mode == MaskEdit::Combine) {
+            if (operation == RegionOp::Add && old)
+                *faces |= *old;
+            else if (operation == RegionOp::Subtract) {
+                if (old)
+                    faces->flip() &= *old;
+                else
+                    faces->reset();
+            }
+        }
+        next.emplace(volume->id(), VolumeRegion{volume->mesh_ptr(), std::move(faces)});
+    }
+    m_screen_region.reset();
+    m_reveal_region = false;
+    m_previous_region = std::move(m_region);
+    m_region = std::move(next);
+    m_selecting = m_moving_window = false;
+    m_rectangle.stop_dragging();
+    apply_region();
+}
+
+void GLGizmoMmuSegmentation::select_screen_region()
+{
+    const auto *object = m_c->selection_info()->model_object();
+    if (!object)
+        return;
+    const auto transforms = mesh_trafo_matrices();
+    const auto casters = m_c->raycaster()->raycasters();
+    if (transforms.size() != casters.size())
+        return;
+    const auto &camera = wxGetApp().plater()->get_camera();
+    const auto &vp = camera.get_viewport();
+    const Matrix4d projection = camera.get_projection_matrix().matrix() * camera.get_view_matrix().matrix();
+    const Matrix4d unproject = projection.inverse();
+    const auto *clip = m_c->object_clipper()->get_clipping_plane();
+    const bool limit_bed = m_parent.get_canvas_type() != GLCanvas3D::CanvasAssembleView;
+    std::vector<Transform3d> inverse;
+    for (const auto &transform : transforms)
+        inverse.emplace_back(transform.inverse());
+
+    // Trace the segment from the near plane to the face center. All model parts
+    // participate, including occluders belonging to the candidate's own volume.
+    auto obscured = [&](const Vec3d &world, const Vec4d &ndc, size_t volume_idx, size_t face, const Vec3d &normal) {
+        const Vec4d start4 = unproject * Vec4d(ndc.x(), ndc.y(), -1., 1.);
+        const Vec3d start = start4.head<3>() / start4.w();
+        for (size_t j = 0; j < casters.size(); ++j) {
+            const Vec3d origin = inverse[j] * start;
+            const Vec3d segment = inverse[j].linear() * (world - start);
+            const double length = segment.norm();
+            if (length == 0.)
+                continue;
+            const Vec3d dir = segment / length;
+            // A face edge-on to its centroid ray has zero projected area. At
+            // a silhouette, roundoff can move that ray just outside the mesh.
+            // Test in volume coordinates and retain both sides of open meshes.
+            if (j == volume_idx && std::abs(normal.dot(dir)) <= 1e-12 * normal.norm())
+                return true;
+            const auto &tree = casters[j]->get_aabb_mesh();
+            const auto hit = tree.query_paint_surface(origin, dir, length - std::max(1e-6, length * 2e-7),
+                [&](size_t other, const Vec3d &local) {
+                    if (j == volume_idx && other == face)
+                        return false;
+                    const Vec3d point = transforms[j] * local;
+                    return (!limit_bed || point.z() >= SINKING_Z_THRESHOLD) && (!clip || !clip->is_point_clipped(point));
+                });
+            if (hit.is_hit())
+                return true;
+        }
+        return false;
+    };
+
+    if (vp[2] <= 0 || vp[3] <= 0)
+        return;
+    const auto start = std::chrono::steady_clock::now();
+    m_rectangle_candidates = 0;
+    const auto bounds = screen_bounds();
+    if (bounds.isEmpty())
+        return;
+    const bool rectangle = m_region_tool == RegionTool::Rectangle;
+    const auto *old = m_moving_window && m_screen_region ? &*m_screen_region : nullptr;
+    ScreenRegion screen{bounds, projection, transforms, Vec2i32(vp[2],vp[3]), {},
+                        old ? old->base : m_region, old ? old->operation : m_region_op, m_through,
+                        !clip || !clip->is_active()};
+    const bool same_view = old && screen.unclipped && old->unclipped && old->through == m_through &&
+        old->viewport == screen.viewport && old->projection == projection && old->transforms.size() == transforms.size() &&
+        std::equal(transforms.begin(), transforms.end(), old->transforms.begin(),
+                   [](const auto &x, const auto &y) { return x.matrix() == y.matrix(); }) &&
+        std::all_of(object->volumes.begin(), object->volumes.end(), [&](const auto *part) {
+            if (!part->is_model_part()) return true;
+            const auto prior = old->raw.find(part->id());
+            return prior != old->raw.end() && prior->second.mesh.lock() == part->mesh_ptr();
+        });
+    // Non-overlapping screen bands limit both BVH traversal and visibility rays
+    // to the difference of two windows. A camera or clip change invalidates reuse.
+    auto difference = [](const Eigen::AlignedBox2d &area, const Eigen::AlignedBox2d &other) {
+        std::vector<Eigen::AlignedBox2d> bands;
+        const auto overlap = area.intersection(other);
+        if (overlap.isEmpty()) { bands.push_back(area); return bands; }
+        auto band = [&](Vec2d lo, Vec2d hi) { if ((hi.array() > lo.array()).all()) bands.emplace_back(lo,hi); };
+        band(area.min(), {overlap.min().x(),area.max().y()});
+        band({overlap.max().x(),area.min().y()}, area.max());
+        band({overlap.min().x(),area.min().y()}, {overlap.max().x(),overlap.min().y()});
+        band({overlap.min().x(),overlap.max().y()}, {overlap.max().x(),area.max().y()});
+        return bands;
+    };
+    m_visibility_tests = 0;
+    edit_region(MaskEdit::Combine, [&](size_t idx, const ModelVolume &volume, FacetMask &faces) {
+        const auto &mesh = volume.mesh().its;
+        const Matrix4d m = projection * transforms[idx].matrix();
+        bool reuse = false;
+        if (same_view) {
+            const auto i = old->raw.find(volume.id());
+            reuse = i != old->raw.end() && i->second.mesh.lock() == volume.mesh_ptr();
+            if (reuse) faces = *i->second.faces;
+        }
+        std::vector<size_t> entering;
+        auto visit = [&](const Eigen::AlignedBox2d &band, bool add) {
+            const double xmin = 2.*(band.min().x()-vp[0])/vp[2]-1., xmax = 2.*(band.max().x()-vp[0])/vp[2]-1.;
+            const double ymin = 2.*(vp[3]-band.max().y()-vp[1])/vp[3]-1., ymax = 2.*(vp[3]-band.min().y()-vp[1])/vp[3]-1.;
+            const std::array<Vec4d,6> planes = {
+                (m.row(0)-xmin*m.row(3)).transpose(), (xmax*m.row(3)-m.row(0)).transpose(),
+                (m.row(1)-ymin*m.row(3)).transpose(), (ymax*m.row(3)-m.row(1)).transpose(),
+                (m.row(3)+m.row(2)).transpose(), (m.row(3)-m.row(2)).transpose()};
+            casters[idx]->get_aabb_mesh().visit_frustum(planes, [&](size_t i) {
+                ++m_rectangle_candidates;
+                const auto &f = mesh.indices[i];
+                const Vec3d center = (mesh.vertices[f[0]].cast<double>() + mesh.vertices[f[1]].cast<double>() + mesh.vertices[f[2]].cast<double>())/3.;
+                const Vec3d world = transforms[idx]*center;
+                if ((limit_bed && world.z() < SINKING_Z_THRESHOLD) || (clip && clip->is_point_clipped(world))) return;
+                Vec4d ndc = projection * world.homogeneous();
+                if (ndc.w() <= 0. || std::abs(ndc.z()) > ndc.w()) return;
+                ndc /= ndc.w();
+                const Vec2d point(vp[0]+(1.+ndc.x())*.5*vp[2], vp[3]-vp[1]-(1.+ndc.y())*.5*vp[3]);
+                if (!band.contains(point) || bounds.contains(point) != add) return;
+                if (!add) { faces.reset(i); return; }
+                if (reuse && old->bounds.contains(point)) return;
+                if (m_region_tool == RegionTool::Lasso && !PaintRegionSelection::inside_lasso(m_selection_path,point)) return;
+                if (m_region_tool == RegionTool::Brush && !PaintRegionSelection::inside_brush(m_selection_path,point,.5*m_brush_diameter)) return;
+                if (m_through) faces.set(i); else entering.push_back(i);
+            });
+        };
+        if (reuse) {
+            for (const auto &band : difference(old->bounds,bounds)) visit(band,false);
+            for (const auto &band : difference(bounds,old->bounds)) visit(band,true);
+        } else visit(bounds,true);
+        // Independent visibility queries read only the existing raycasters.
+        // Avoid concurrent bit writes even if two faces share a mask word.
+        std::vector<unsigned char> visible(entering.size());
+        auto test = [&](size_t j) {
+            size_t i = entering[j];
+            const auto &f = mesh.indices[i];
+            const Vec3d a = mesh.vertices[f[0]].cast<double>();
+            const Vec3d b = mesh.vertices[f[1]].cast<double>();
+            const Vec3d c = mesh.vertices[f[2]].cast<double>();
+            const Vec3d world = transforms[idx] * ((a + b + c) / 3.);
+            Vec4d p = projection*world.homogeneous();
+            p /= p.w();
+            visible[j] = !obscured(world, p, idx, i, (b - a).cross(c - a));
+        };
+        if (entering.size() >= 2048) tbb::parallel_for(size_t(0), entering.size(), test);
+        else for (size_t j=0; j<entering.size(); ++j) test(j);
+        for (size_t j=0; j<entering.size(); ++j) if (visible[j]) faces.set(entering[j]);
+        m_visibility_tests += entering.size();
+        if (rectangle) screen.raw.emplace(volume.id(), VolumeRegion{volume.mesh_ptr(),std::make_shared<FacetMask>(faces)});
+    });
+    if (rectangle) m_screen_region = std::move(screen);
+    m_rectangle_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+}
+
+void GLGizmoMmuSegmentation::focus_region()
+{
+    const auto *object = m_c->selection_info()->model_object();
+    if (!object || !m_selected_faces)
+        return;
+    const auto transforms = mesh_trafo_matrices();
+    size_t idx = 0;
+    BoundingBoxf3 box;
+    for (const auto *volume : object->volumes) {
+        if (!volume->is_model_part())
+            continue;
+        const auto *mask = m_triangle_selectors[idx]->paint_region();
+        const auto &mesh = volume->mesh().its;
+        if (mask)
+            for (auto i = mask->find_first(); i != mask->npos; i = mask->find_next(i))
+                for (int v : mesh.indices[i])
+                    box.merge(Vec3d(transforms[idx] * mesh.vertices[v].cast<double>()));
+        ++idx;
+    }
+    auto &camera = wxGetApp().plater()->get_camera();
+    if (!m_prefocus_view)
+        m_prefocus_view = SavedView{camera.get_position(), camera.get_target(), camera.get_dir_up(), camera.get_zoom()};
+    camera.zoom_to_box(box);
+    invalidate_paint_hit();
+    m_parent.set_as_dirty();
+}
+
+void GLGizmoMmuSegmentation::restore_region_view()
+{
+    if (m_prefocus_view) {
+        auto &camera = wxGetApp().plater()->get_camera();
+        camera.look_at(m_prefocus_view->position, m_prefocus_view->target, m_prefocus_view->up);
+        camera.set_zoom(m_prefocus_view->zoom);
+        m_prefocus_view.reset();
+        invalidate_paint_hit();
+        m_parent.set_as_dirty();
+    }
+}
+
+void GLGizmoMmuSegmentation::region_help(const wxString &message) const
+{
+    if (ImGui::IsItemHovered())
+        m_imgui->tooltip(message, 25.f * ImGui::GetFontSize());
+}
+
+wxString GLGizmoMmuSegmentation::active_selection_tool() const
+{
+    switch (m_region_tool) {
+    case RegionTool::Lasso:     return _L("Lasso");
+    case RegionTool::Brush:     return _L("Selection brush");
+    case RegionTool::Connected: return _L("Connected faces");
+    case RegionTool::Box:       return _L("Selection box");
+    case RegionTool::Height:    return _L("Height band");
+    default:                    return _L("Rectangle");
+    }
+}
+
+void GLGizmoMmuSegmentation::enable_region_selection()
+{
+    m_region_enabled = true;
+    enter_region_mode();
+}
+
+void GLGizmoMmuSegmentation::enter_region_mode()
+{
+    reset_visible_region();
+    m_selecting = m_region_enabled && !m_automatic &&
+        std::none_of(m_region.begin(), m_region.end(), [](const auto &entry) {
+            return entry.second.faces && entry.second.faces->any();
+        });
+    m_moving_window = m_reveal_region = false;
+    m_region_tool = RegionTool::Rectangle;
+    m_rectangle.stop_dragging();
+    m_selection_path.clear();
+    apply_region();
+}
+
+void GLGizmoMmuSegmentation::render_region_controls()
+{
+    m_imgui->text(_L("Geometry selection"));
+    // The standard toolbar uses white check marks on a transparent frame.
+    // Give unfilled checkboxes and radio dots a contrasting color in each theme.
+    ImGui::PushStyleColor(ImGuiCol_CheckMark, m_is_dark_mode ? ImVec4(.35f,.90f,.81f,1.f) : ImVec4(0.f,.37f,.34f,1.f));
+    ScopeGuard restore_style([] { ImGui::PopStyleColor(); });
+    auto radio = [&](const wxString &label, bool active, const wxString &tip) {
+        const bool clicked = m_imgui->radio_button(label, active);
+        region_help(tip);
+        if (clicked) m_parent.request_extra_frame();
+        return clicked;
+    };
+    if (m_imgui->checkbox(_L("Regional painting"), m_region_enabled)) {
+        if (!m_region_enabled)
+            restore_region_view();
+        enter_region_mode();
+    }
+    region_help(_L("Limit painting to the current view or choose an area manually."));
+    if (m_region_enabled) {
+        if (radio(_L("Automatic (visible on screen)"), m_automatic,
+                  _L("Paint the visible surface. Rotate, pan or zoom to change which faces can be painted.")) && !m_automatic) {
+            restore_region_view();
+            m_automatic = true;
+            enter_region_mode();
+        }
+        if (radio(_L("Manual selection"), !m_automatic,
+                  _L("Draw a rectangle or use another selection tool to choose which faces can be painted.")) && m_automatic) {
+            m_automatic = false;
+            enter_region_mode();
+        }
+    }
+    if (!m_region_enabled)
+        m_imgui->text(_L("Off · Painting the full model"));
+    else if (m_automatic) {
+        if (m_visible_ready)
+            m_imgui->text(wxString::Format(_L("Visible faces: %zu of %zu (%.2f%%)"), m_selected_faces, m_total_faces,
+                m_total_faces ? 100. * double(m_selected_faces) / double(m_total_faces) : 0.));
+        else
+            m_imgui->text(_L("Updating visible faces…"));
+    } else if (m_moving_window)
+        m_imgui->text(_L("Move or resize the rectangle"));
+    else if (m_selecting) {
+        const auto tool = active_selection_tool();
+        m_imgui->text(GUI::format(m_rectangle.is_dragging() ? _L("Selecting geometry · %1%") :
+                                  _L("Awaiting selection · %1%"), tool));
+    } else
+        m_imgui->text(m_selected_faces ? _L("Ready · Painting selected faces") : _L("Empty selection · Choose a selection tool"));
+    m_imgui->checkbox(_L("Painting diagnostics"), m_show_paint_timings);
+    region_help(_L("Show the last selection, brush, model commit and GPU upload timings."));
+    if (m_show_paint_timings) {
+        if (m_region_enabled && !m_automatic) ImGui::Text("Rectangle %.2f ms | %zu candidates", m_rectangle_ms, m_rectangle_candidates);
+        ImGui::Text("Model commit %.2f ms", m_publish_ms);
+        const bool log = m_imgui->button(_L("Log painting timings"), _L("Write these timings to the portable application log."));
+        for (size_t i = 0; i < m_triangle_selectors.size(); ++i) {
+            const auto &traversal = m_triangle_selectors[i]->traversal_stats();
+            ImGui::Text("%s %.2f ms | %zu candidates", traversal.stage, traversal.ms, traversal.candidates);
+            auto &stats = static_cast<TriangleSelectorPatch &>(*m_triangle_selectors[i]).render_stats();
+            ImGui::Text("%s #%zu", stats.stage, stats.revision);
+            ImGui::Text("Volume %zu | %zu pages | %.2f ms geometry", i + 1, stats.pages, stats.geometry_ms);
+            ImGui::Text("  %.2f ms upload | %.1f KiB", stats.upload_ms, double(stats.upload_bytes) / 1024.);
+            if (log)
+                BOOST_LOG_TRIVIAL(info) << "Regional painting volume=" << i + 1 << " operation=" << traversal.stage
+                    << " traversal_ms=" << traversal.ms << " candidates=" << traversal.candidates
+                    << " render_stage=" << stats.stage << " render_revision=" << stats.revision << " visibility_tests=" << m_visibility_tests
+                    << " rectangle_ms=" << m_rectangle_ms << " rectangle_candidates=" << m_rectangle_candidates
+                    << " publish_ms=" << m_publish_ms << " geometry_ms=" << stats.geometry_ms
+                    << " pages=" << stats.pages << " upload_ms=" << stats.upload_ms << " upload_bytes=" << stats.upload_bytes;
+        }
+    }
+    if (!m_region_enabled || m_automatic) { ImGui::Separator(); return; }
+    if (radio(_L("Visible only"), !m_through, _L("Select only face centers visible from this camera. Surfaces behind other geometry stay outside the selection."))) m_through = false;
+    ImGui::SameLine();
+    if (radio(_L("Through selection"), m_through, _L("Select face centers throughout the projected area, including surfaces behind the front surface."))) m_through = true;
+    if (radio(_L("Replace faces"), m_region_op == RegionOp::Replace, _L("Use only the faces in the next gesture as the editable selection. Existing filament colors are preserved."))) m_region_op = RegionOp::Replace;
+    ImGui::SameLine();
+    if (radio(_L("Add faces"), m_region_op == RegionOp::Add, _L("Keep the current selection and include faces from the next gesture."))) m_region_op = RegionOp::Add;
+    ImGui::SameLine();
+    if (radio(_L("Subtract faces"), m_region_op == RegionOp::Subtract, _L("Remove faces in the next gesture from the editable selection."))) m_region_op = RegionOp::Subtract;
+    if (m_imgui->button(m_selecting && !m_moving_window && m_region_tool == RegionTool::Rectangle ? _L("Cancel rectangle") : _L("Select rectangle"), _L("Drag a rectangle around face centers and release to resume painting. Right-click cancels the gesture."))) {
+        m_rectangle.stop_dragging();
+        const bool cancel = m_selecting && !m_moving_window && m_region_tool == RegionTool::Rectangle;
+        m_moving_window = m_reveal_region = false;
+        m_region_tool = RegionTool::Rectangle;
+        m_selection_path.clear();
+        m_selecting = !cancel;
+        apply_region();
+    }
+    if (m_screen_region) {
+        ImGui::SameLine();
+        if (m_imgui->button(m_moving_window ? _L("Finish moving") : _L("Move / resize"),
+                _L("Drag inside the rectangle to move it, or drag a corner or edge to resize it. Release to resume painting."))) {
+            m_moving_window = !m_moving_window;
+            m_selecting = m_moving_window;
+            m_region_tool = RegionTool::Rectangle;
+            m_rectangle.stop_dragging();
+            apply_region();
+        }
+    }
+    render_region_preview();
+    if (m_previous_region) {
+        if (m_imgui->button(_L("Previous region"), _L("Switch between the current and previous geometry selection, then resume painting."))) {
+            m_region.swap(*m_previous_region);
+            m_screen_region.reset();
+            m_moving_window = m_reveal_region = false;
+            m_selecting = false;
+            m_rectangle.stop_dragging();
+            apply_region();
+        }
+    }
+    if (m_imgui->button(_L("Clear selection"), _L("Empty the editable geometry selection. Paint assignments stay in the project.")))
+        edit_region(MaskEdit::Modify, [](size_t, const ModelVolume &, FacetMask &faces) { faces.reset(); });
+    m_imgui->text(wxString::Format(_L("Selected faces: %zu of %zu (%.2f%%)"), m_selected_faces, m_total_faces,
+                                   m_total_faces ? 100. * double(m_selected_faces) / double(m_total_faces) : 0.));
+    if (m_imgui->checkbox(_L("Advanced selection"), m_advanced) && !m_advanced && m_region_tool != RegionTool::Rectangle) {
+        m_selecting = false;
+        m_rectangle.stop_dragging();
+        m_selection_path.clear();
+        apply_region();
+    }
+    region_help(_L("Show lasso, selection brush, connected faces, spatial selection and edge-ring controls. These edit geometry selection."));
+    if (m_advanced) render_advanced_controls();
+    using Outside = TriangleSelectorGUI::OutsideRegion;
+    m_imgui->text(_L("Unselected geometry"));
+    auto display = [&](const wxString &label, Outside mode, const wxString &tip) {
+        if (radio(label, m_outside == mode, tip)) {
+            m_outside = mode;
+            apply_region();
+        }
+    };
+    display(_L("Lock"), Outside::Lock, _L("Keep unselected faces in their original colors. They block the brush and cannot be painted."));
+    ImGui::SameLine();
+    display(_L("Dim"), Outside::Dim, _L("Mute only unselected faces. They stay locked and block the brush."));
+    ImGui::SameLine();
+    display(_L("Hide"), Outside::Hide, _L("Hide unselected faces and paint through them onto the selected surface."));
+    if (m_imgui->checkbox(_L("Reveal full model"), m_reveal_region))
+        apply_region();
+    region_help(_L("Temporarily show every face. Only the active region can be painted."));
+    if (m_imgui->button(_L("Focus selection"), _L("Frame the selected faces in the viewport. Full model restores the view.")))
+        focus_region();
+    ImGui::SameLine();
+    if (m_imgui->button(_L("Full model"), _L("Return to whole-model painting and restore the view. The region can be reused until you close Color Painting."))) {
+        if (m_prefocus_view)
+            restore_region_view();
+        else
+            wxGetApp().plater()->get_camera().zoom_to_box(m_parent.get_selection().get_bounding_box());
+        m_rectangle.stop_dragging();
+        m_moving_window = m_reveal_region = false;
+        m_region_enabled = m_selecting = false;
+        apply_region();
+    }
+    ImGui::Separator();
 }
 
 void GLGizmoMmuSegmentation::init_model_triangle_selectors()
 {
+    cancel_brush_drag();
     const ModelObject *mo = m_c->selection_info()->model_object();
+    std::vector<ModelVolume *> volumes;
+    if (mo && !m_extruders_colors.empty())
+        for (auto *volume : mo->volumes)
+            if (volume->is_model_part()) volumes.push_back(volume);
+
+    const auto max_state = EnforcerBlockerType(std::min(m_extruders_colors.size(), size_t(EnforcerBlockerType::ExtruderMax)));
+    bool reuse = volumes.size() == m_triangle_selectors.size() && volumes.size() == m_selector_sources.size()
+        && m_selector_color_count == m_extruders_colors.size();
+    for (size_t i = 0; i < volumes.size() && reuse; ++i) {
+        const auto &source = m_selector_sources[i];
+        const auto &volume = *volumes[i];
+        reuse = source.volume == volume.id() && source.mesh.lock() == volume.mesh_ptr()
+            && source.paint && volume.mmu_segmentation_facets.paint_revision()
+            && source.paint->pages.size() == volume.mmu_segmentation_facets.paint_revision()->pages.size();
+    }
+    if (reuse) {
+        for (size_t i = 0; i < volumes.size(); ++i) {
+            auto &selector = *m_triangle_selectors[i];
+            auto &source = m_selector_sources[i];
+            const auto &annotation = volumes[i]->mmu_segmentation_facets;
+            const auto &target = annotation.paint_revision();
+            selector.seed_fill_unselect_all_triangles();
+            for (size_t page = 0; page < target->pages.size(); ++page)
+                if (source.paint->pages[page] != target->pages[page] || selector.dirty_model_pages().test(page))
+                    selector.restore_page(page, target->pages[page]->data, max_state);
+            selector.acknowledge_model_paint(annotation.timestamp());
+            selector.request_update_render_data(true);
+            source.paint = target;
+            m_volumes_extruder_idxs[i] = volumes[i]->extruder_id();
+        }
+        update_triangle_selectors_colors();
+        apply_region();
+        return;
+    }
+
     m_triangle_selectors.clear();
+    m_selector_sources.clear();
     m_volumes_extruder_idxs.clear();
-
-    // Don't continue when extruders colors are not initialized
-    if(m_extruders_colors.empty())
-        return;
-
-    // BBS: Don't continue when model object is null
-    if (mo == nullptr)
-        return;
-
-    for (const ModelVolume *mv : mo->volumes) {
-        if (!mv->is_model_part())
-            continue;
-
+    m_selector_color_count = m_extruders_colors.size();
+    for (ModelVolume *mv : volumes) {
         int extruder_idx = (mv->extruder_id() > 0) ? mv->extruder_id() - 1 : 0;
         // A volume may be assigned to a mixed-color slot, whose index can sit past the
         // physical colour list; fall back to the first colour rather than reading OOB.
@@ -750,12 +1653,22 @@ void GLGizmoMmuSegmentation::init_model_triangle_selectors()
         const TriangleMesh* mesh = &mv->mesh();
         m_triangle_selectors.emplace_back(std::make_unique<TriangleSelectorPatch>(*mesh, ebt_colors, 0.2));
         // Reset of TriangleSelector is done inside TriangleSelectorMmGUI's constructor, so we don't need it to perform it again in deserialize().
-        EnforcerBlockerType max_ebt = (EnforcerBlockerType)std::min(m_extruders_colors.size(), (size_t)EnforcerBlockerType::ExtruderMax);
-        m_triangle_selectors.back()->deserialize(mv->mmu_segmentation_facets.get_data(), false, max_ebt);
+        auto &annotation = mv->mmu_segmentation_facets;
+        annotation.prepare_paint_pages(mesh->its.indices.size());
+        const auto &revision = annotation.paint_revision();
+        if (revision) {
+            for (const auto &page : revision->pages)
+                if (!page->data.triangles_to_split.empty())
+                    m_triangle_selectors.back()->deserialize(page->data, false, max_state);
+        } else
+            m_triangle_selectors.back()->deserialize(annotation.get_data(), false, max_state);
+        m_selector_sources.push_back({mv->id(), mv->mesh_ptr(), revision});
+        m_triangle_selectors.back()->acknowledge_model_paint(mv->mmu_segmentation_facets.timestamp());
         m_triangle_selectors.back()->request_update_render_data();
         m_triangle_selectors.back()->set_wireframe_needed(true);
         m_volumes_extruder_idxs.push_back(mv->extruder_id());
     }
+    apply_region();
 }
 
 void GLGizmoMmuSegmentation::update_triangle_selectors_colors()
@@ -796,6 +1709,9 @@ void GLGizmoMmuSegmentation::tool_changed(wchar_t old_tool, wchar_t new_tool)
         (old_tool != ImGui::GapFillIcon && new_tool != ImGui::GapFillIcon))
         return;
 
+    std::optional<wxBusyInfo> working;
+    if (new_tool == ImGui::GapFillIcon && m_total_faces >= 100000)
+        working.emplace(_L("Finding small painted patches…"), m_parent.get_wxglcanvas());
     for (auto& selector_ptr : m_triangle_selectors) {
         TriangleSelectorPatch* tsp = dynamic_cast<TriangleSelectorPatch*>(selector_ptr.get());
         tsp->set_filter_state(new_tool == ImGui::GapFillIcon);
@@ -990,14 +1906,17 @@ void GLGizmoMmuSegmentation::update_used_filaments()
     }
 
     // Add painted states
-    for (const auto& selector : m_triangle_selectors) {
-        if (!selector) continue;
-        TriangleSelector::TriangleSplittingData data = selector->serialize();
-        std::vector<EnforcerBlockerType> states = TriangleSelector::extract_used_facet_states(data);
-        for (EnforcerBlockerType s : states) {
-             int idx = (int)s - (int)EnforcerBlockerType::Extruder1;
-             if (idx >= 0 && idx < m_extruders_colors.size())
-                 m_used_filaments.insert((size_t)idx);
+    const ModelObject *object = m_c->selection_info()->model_object();
+    if (!object)
+        return;
+    for (const auto *volume : object->volumes) {
+        if (!volume->is_model_part())
+            continue;
+        const auto &states = volume->mmu_segmentation_facets.used_states();
+        for (size_t i = size_t(EnforcerBlockerType::Extruder1); i < states.size(); ++i) {
+            const size_t idx = i - size_t(EnforcerBlockerType::Extruder1);
+            if (states[i] && idx < m_extruders_colors.size())
+                m_used_filaments.insert(idx);
         }
     }
 }
@@ -1134,6 +2053,17 @@ void GLGizmoMmuSegmentation::remap_filament_assignments()
         ++idx;
         TriangleSelectorGUI* ts = m_triangle_selectors[idx].get();
         if (!ts) continue;
+
+        if (ts->paint_region()) {
+            auto local_map = state_map;
+            const size_t base = size_t(std::max(1, mv->extruder_id()));
+            if (base < local_map.size() && local_map[base] != EnforcerBlockerType(base))
+                local_map[0] = local_map[base];
+            ts->remap_triangle_state(local_map);
+            ts->request_update_render_data(true);
+            updated = true;
+            continue;
+        }
 
         // Remap painted triangles
         ts->remap_triangle_state(state_map);

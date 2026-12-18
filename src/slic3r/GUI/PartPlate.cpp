@@ -7334,6 +7334,23 @@ int PartPlateList::find_instance_belongs(int obj_id, int instance_id)
 
 //notify instance's update, need to refresh the instance in plates
 //newly added or modified
+// Paint changes do not move instances or change their printable bounds.
+void PartPlateList::invalidate_painted_object(int object_index, size_t instance_count)
+{
+    for (PartPlate *plate : m_plate_list) {
+        for (size_t i = 0; i < instance_count; ++i) {
+            if (!plate->contain_instance(object_index, int(i)))
+                continue;
+            plate->update_slice_result_valid_state();
+            plate->thumbnail_data.reset();
+            plate->no_light_thumbnail_data.reset();
+            plate->top_thumbnail_data.reset();
+            plate->pick_thumbnail_data.reset();
+            break;
+        }
+    }
+}
+
 int PartPlateList::notify_instance_update(int obj_id, int instance_id, bool is_new)
 {
 	int ret = 0, index;

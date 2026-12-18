@@ -48,6 +48,7 @@ extern Slic3r::ColorRGBA              adjust_color_for_rendering(const Slic3r::C
 
 
 namespace Slic3r {
+class FacetPaintRevision;
 
 class SLAPrintObject;
 enum  SLAPrintObjectStep : unsigned int;
@@ -250,6 +251,9 @@ public:
     // BBS
     mutable std::vector<GUI::GLModel> mmuseg_models;
     mutable ObjectBase::Timestamp       mmuseg_ts;
+    std::shared_ptr<const FacetPaintRevision> mmuseg_revision;
+    std::weak_ptr<const TriangleMesh> mmuseg_mesh;
+    bool mmuseg_chunked = false;
 
     // Ranges of triangle and quad indices to be rendered.
     std::pair<size_t, size_t>   tverts_range;

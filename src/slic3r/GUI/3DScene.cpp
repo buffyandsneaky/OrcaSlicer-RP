@@ -1,3 +1,4 @@
+#include "slic3r/GUI/PaintTrace.hpp"
 #include <array>
 #include <algorithm>
 #include <functional>
@@ -38,6 +39,8 @@
 #include "libslic3r/Point.hpp"
 #include "slic3r/GUI/ImGuiWrapper.hpp"
 #include "libslic3r/Model.hpp"
+#include "libslic3r/PaintedSurface.hpp"
+#include <tbb/parallel_for.h>
 #include "libslic3r/Technologies.hpp"
 #include <optional>
 #include "slic3r/GUI/OpenGLManager.hpp"
@@ -561,7 +564,7 @@ void GLVolume::simple_render(GLShaderProgram* shader, ModelObjectPtrs& model_obj
     ModelObject* model_object = nullptr;
     ModelVolume* model_volume = nullptr;
     do {
-        if ((!printable) || object_idx() >= model_objects.size())
+        if (picking || ban_color_volume || !printable || object_idx() >= model_objects.size())
             break;
         model_object = model_objects[object_idx()];
 
@@ -572,20 +575,68 @@ void GLVolume::simple_render(GLShaderProgram* shader, ModelObjectPtrs& model_obj
             break;
 
         color_volume = true;
-        if (model_volume->mmu_segmentation_facets.timestamp() != mmuseg_ts) {
-            mmuseg_models.clear();
-            std::vector<indexed_triangle_set> its_per_color;
-            model_volume->mmu_segmentation_facets.get_facets(*model_volume, its_per_color);
-            mmuseg_models.resize(its_per_color.size());
-            for (int idx = 0; idx < its_per_color.size(); idx++) {
-                mmuseg_models[idx].init_from(its_per_color[idx]);
+        auto &annotation = model_volume->mmu_segmentation_facets;
+        // Smooth corner normals depend on neighboring faces across chunk
+        // boundaries. Keep the whole surface for that mode and ranged draws.
+        const bool smooth_normals = wxApp::GetInstance() != nullptr && GUI::wxGetApp().app_config &&
+            GUI::wxGetApp().app_config->get_bool(SETTING_OPENGL_PHONG_SMOOTH_NORMALS);
+        const bool can_chunk = !smooth_normals && tverts_range == std::make_pair<size_t, size_t>(0, -1) &&
+            model_volume->mesh().its.indices.size() >= 100000;
+        const bool mesh_changed = mmuseg_mesh.lock() != model_volume->mesh_ptr();
+        if (annotation.timestamp() != mmuseg_ts || can_chunk != mmuseg_chunked || mesh_changed) {
+            const auto revision = can_chunk ? painted_surface_revision(annotation, model_volume->mesh().its.indices.size()) : nullptr;
+            GUI::PaintTrace trace("volume_colors");
+            if (revision) {
+                constexpr size_t pages_per_chunk = 65536 / TriangleSelector::paint_page_size;
+                constexpr size_t states = size_t(EnforcerBlockerType::ExtruderMax) + 1;
+                const size_t pages = revision->pages.size();
+                const size_t chunks = (pages + pages_per_chunk - 1) / pages_per_chunk;
+                const bool full = mesh_changed || !mmuseg_revision || mmuseg_revision->pages.size() != pages;
+                if (full) {
+                    mmuseg_models.clear();
+                    mmuseg_models.resize(chunks * states);
+                }
+                std::vector<size_t> changed;
+                for (size_t chunk = 0; chunk < chunks; ++chunk) {
+                    const size_t first = chunk * pages_per_chunk;
+                    const size_t end = std::min(first + pages_per_chunk, pages);
+                    if (full || !std::equal(revision->pages.begin() + first, revision->pages.begin() + end,
+                                            mmuseg_revision->pages.begin() + first, [](const auto &a, const auto &b) {
+                                                return a == b || a->data == b->data;
+                                            }))
+                        changed.push_back(chunk);
+                }
+                std::vector<std::vector<indexed_triangle_set>> built(changed.size());
+                const TriangleMesh &mesh = model_volume->mesh();
+                tbb::parallel_for(size_t(0), changed.size(), [&](size_t i) {
+                    const size_t first = changed[i] * pages_per_chunk;
+                    built[i] = painted_surface_chunk(mesh, *revision, first, std::min(first + pages_per_chunk, pages));
+                });
+                for (size_t i = 0; i < changed.size(); ++i) {
+                    for (size_t state = 0; state < states; ++state) {
+                        auto &batch = mmuseg_models[changed[i] * states + state];
+                        batch.reset();
+                        if (!built[i][state].indices.empty())
+                            batch.init_from(built[i][state]);
+                    }
+                }
+            } else {
+                mmuseg_models.clear();
+                std::vector<indexed_triangle_set> by_color;
+                annotation.get_facets(*model_volume, by_color);
+                mmuseg_models.resize(by_color.size());
+                for (size_t state = 0; state < by_color.size(); ++state)
+                    if (!by_color[state].indices.empty())
+                        mmuseg_models[state].init_from(by_color[state]);
             }
-
-            mmuseg_ts = model_volume->mmu_segmentation_facets.timestamp();
+            mmuseg_chunked = can_chunk;
+            mmuseg_mesh = model_volume->mesh_ptr();
+            mmuseg_revision = revision;
+            mmuseg_ts = annotation.timestamp();
         }
     } while (0);
 
-    if (color_volume && !picking && !ban_color_volume) {
+    if (color_volume) {
         const bool brighten_selected = selected && !disabled && !force_native_color && !force_neutral_color;
 
         // when force_transparent, we need to keep the alpha
@@ -594,8 +645,9 @@ void GLVolume::simple_render(GLShaderProgram* shader, ModelObjectPtrs& model_obj
                 extruder_color.a(render_color.a());
         }
 
-        for (int idx = 0; idx < mmuseg_models.size(); idx++) {
-            GUI::GLModel &m = mmuseg_models[idx];
+        for (size_t batch = 0; batch < mmuseg_models.size(); ++batch) {
+            int idx = int(batch % (size_t(EnforcerBlockerType::ExtruderMax) + 1));
+            GUI::GLModel &m = mmuseg_models[batch];
             if (!m.is_initialized())
                 continue;
 
