@@ -1,3 +1,50 @@
+# OrcaSlicer RP · Regional Painting
+
+**Paint the detail you zoomed in on. Keep the full model intact.**
+
+This is my independent experimental fork of [OrcaSlicer](https://github.com/OrcaSlicer/OrcaSlicer). I’m developing Regional Painting to make detailed multicolor work more responsive on high-polygon models.
+
+## Why I started this project
+
+I was painting a bust with **3,214,162 triangles and 16 filaments**. I’d zoom in, paint a tiny spot, release the mouse, then move to the next spot. Sometimes OrcaSlicer appeared to freeze. Even undoing a single mark could leave me waiting. When you’re painting hundreds of small details, those pauses break the rhythm of the work.
+
+In one close-up, just **57,570 faces** were visible. That’s **1.79% of the model**. The other 98.21% was outside the view or hidden behind the surface I was painting.
+
+That led me to two questions.
+
+> **If I’m painting only what I can see, why should a tiny brush stroke have to wait for work on the entire model? And where the work is independent, why can’t several CPU cores share it?**
+
+I wanted to keep every triangle. Simplifying the mesh would mean losing the very detail I was trying to paint.
+
+## Where the delays came from
+
+The original brush could already find nearby faces, and parts of OrcaSlicer already used multiple CPU cores. The expensive part could happen **after the brush found its target**. Recording a small change could involve walking through model parts and scanning their original triangles to save the paint data. Preparing the display and recording undo history could add more work.
+
+Some of those steps ran in sequence on the same thread that handles the mouse and updates the window. While that thread was busy, the next stroke had to wait. Adding CPU cores alone couldn’t fix that.
+
+## My approach
+
+1. **Use the view as the working area.** In Automatic mode, zoom in and paint the visible surfaces. The region stays steady during a stroke and updates after you pan, rotate or zoom. There’s no rectangle to draw.
+2. **Let the painter choose a fixed area when needed.** In Manual mode, select the faces you want to work on. They stay selected as you turn the model. Lock, dim or hide the rest to protect nearby details.
+3. **Reuse work that hasn’t changed.** Keep existing paint data where possible and refresh affected sections of the display. A small edit should require a small amount of work.
+4. **Share independent work across CPU cores.** Workers can check visibility in parallel. Paint changes still commit in order, so a later stroke can’t overtake an earlier one and each stroke keeps its own undo step.
+
+The region controls **where you can paint**. It doesn’t cut away geometry, lower the model’s resolution or remove hidden parts from the slice. Your brush still determines the shape of the mark.
+
+## Project status
+
+RP v0.7.5 is an experimental preview. Regional Painting starts off. In an RP build, open **Color Painting → Regional painting**, then choose **Automatic** or **Manual selection**. Use a copy of your project and inspect the sliced preview.
+
+Testing has covered Windows x64 and Linux x86-64 under Ubuntu 24.04 on WSL2. Refreshing visibility after camera movement can still take time, and some WSL2 strokes and rotations still lag. Native Linux hardware and macOS remain unverified. The developer materials cover macOS build preparation.
+
+This fork is independent of the official project. The upstream links and downloads below belong to OrcaSlicer. RP preview packages will be listed separately under [this fork’s Releases](https://github.com/buffyandsneaky/OrcaSlicer-RP/releases) when available.
+
+Development, testing and documentation were AI-assisted. OrcaSlicer’s AGPL-3.0 license, copyright notices and third-party acknowledgments are preserved.
+
+---
+
+## Original OrcaSlicer project
+
 <div align="center">
 
 <picture>
@@ -203,39 +250,6 @@ If you're running Klipper, it's recommended to add the following configuration t
 [gcode_arcs]
 resolution: 0.1
 ```
-
-# Supports
-
-**OrcaSlicer** is an open-source project, and we're deeply grateful to all our sponsors and backers.  
-Their generous support helps fund filaments and other essential 3D printing materials for the project.  
-Thank you! :)
-
-## Sponsors
-
-<table>
-<tr>
-<td>
-<a href="https://qidi3d.com/" style="display:inline-block; border-radius:8px; background:#fff;">
-  <img src="SoftFever_doc\sponsor_logos\QIDI.png" alt="QIDI" width="100" height="100">
-</a>
-</td>
-<td>
-<a href="https://bigtree-tech.com/" style="display:inline-block; border-radius:8px; background:#222;">
-    <img src="SoftFever_doc\sponsor_logos\BigTreeTech.png" alt="BIGTREE TECH" width="100" height="100">
-</a>
-</td>
-</tr>
-</table>
-
-## Backers:
-
-**Ko-fi supporters** ☕: [Backers list](https://github.com/user-attachments/files/16147016/Supporters_638561417699952499.csv)
-
-## Support the project
-
-<a href="https://github.com/sponsors/SoftFever"><img src="https://img.shields.io/badge/GitHub%20Sponsors-30363D?style=flat&logo=GitHub-Sponsors&logoColor=EA4AAA" height="50"></a>  
-<a href="https://ko-fi.com/G2G5IP3CP"><img src="https://img.shields.io/badge/Support_me_on_Ko--fi-FF5E5B?style=flat&logo=ko-fi&logoColor=white" height="50"></a>  
-<a href="https://paypal.me/softfever3d"><img src="https://img.shields.io/badge/PayPal-003087?style=flat&logo=paypal&logoColor=fff" height="50"></a>
 
 ## Some Background
 
