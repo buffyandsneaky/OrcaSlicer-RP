@@ -1,3 +1,4 @@
+#include "libslic3r/VirtualPrinter.hpp"
 #include "Http.hpp"
 #include "libslic3r_version.h"
 
@@ -462,6 +463,10 @@ std::string Http::priv::body_size_error()
 
 void Http::priv::http_perform()
 {
+    if (virtual_printer()) {
+        if (errorfn) errorfn({}, "Virtual H2C is offline", 0);
+        return;
+    }
 	::curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
 	::curl_easy_setopt(curl, CURLOPT_POSTREDIR, CURL_REDIR_POST_ALL);
 	::curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writecb);

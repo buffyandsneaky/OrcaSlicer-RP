@@ -1,3 +1,5 @@
+#include "SupportEngineering.hpp"
+#include "slic3r/GUI/PaintTrace.hpp"
 #include "libslic3r/libslic3r.h"
 #include "slic3r/GUI/SyntheticInput.hpp"
 #include "slic3r/GUI/ToolbarLayout.hpp"
@@ -103,6 +105,7 @@
 #include "WipeTowerDialog.hpp"
 #include "ToolbarCustomizeDialog.hpp"
 #include "GUI_App.hpp"
+#include "FilamentMapPanel.hpp"
 #include "Shortcuts.hpp"
 #include "GUI_ObjectList.hpp"
 #include "GUI_Colors.hpp"
@@ -3162,6 +3165,7 @@ bool GLCanvas3D::make_current_for_postinit() {
 // Redraws the scene and presents it.
 void GLCanvas3D::render(bool only_init)
 {
+    PaintTrace trace("frame");
     m_presented_signature.reset();
     _render_frame(true, only_init);
 }
@@ -3299,11 +3303,12 @@ void GLCanvas3D::_render_frame(bool scene_dirty, bool only_init)
     const ImGuiID active_id = ImGui::GetActiveID();
     wxGetApp().imgui()->new_frame();
 
-    if (_update_inactive_plates_visibility())
+    const bool engineering = SupportEngineering::active(this);
+    if (!engineering && _update_inactive_plates_visibility())
         scene_dirty = true;
 
     // Only the Preview showing G-code draws the sliders and toolpaths.
-    const bool render_gcode = m_canvas_type == ECanvasType::CanvasPreview && m_render_preview;
+    const bool render_gcode = !engineering && m_canvas_type == ECanvasType::CanvasPreview && m_render_preview;
     // Slider moves made since the last frame reach the toolpaths before they are drawn, so a frame drawn
     // right after a move, such as a screenshot, shows it.
     if (render_gcode && apply_gcode_sliders())
@@ -3311,7 +3316,7 @@ void GLCanvas3D::_render_frame(bool scene_dirty, bool only_init)
 
     // Orca: found again by the regular picking pass, which is not run while dragging.
     m_layers_editing.hover_z = -1000.0f;
-    if (m_picking_enabled && !m_benchmarking) {
+    if (!engineering && m_picking_enabled && !m_benchmarking) {
         if (m_rectangle_selection.is_dragging())
             // picking pass using rectangle selection
             _rectangular_selection_picking_pass();
@@ -3341,13 +3346,17 @@ void GLCanvas3D::_render_frame(bool scene_dirty, bool only_init)
 
     // An overlay-only frame reuses the last scene pass. The overlay is rebuilt either way, and drawn
     // below once it is known whether the frame differs from the one on screen.
-    const bool reuse_scene = !scene_dirty && _can_reuse_cached_scene(camera);
+    const bool reuse_scene = !engineering && !scene_dirty && _can_reuse_cached_scene(camera);
     // Only frames that redraw the scene are profiled.
     if (!reuse_scene && (_is_render_timings_enabled() || m_frame_profiler.is_averaging()))
         m_frame_profiler.begin_frame();
     Slic3r::ScopeGuard profiler_guard([this]() { m_frame_profiler.end_frame(); });
     if (!reuse_scene) {
-        _render_scene(camera, cnv_size);
+        if (engineering)
+            SupportEngineering::draw(cnv_size.get_width(), cnv_size.get_height());
+        else
+            _render_scene(camera, cnv_size);
+        ++m_frame_counts.scene;
         if (!overlay_tick)
             m_render_stats.increment_scene_fps_counter();
     }
@@ -3359,7 +3368,11 @@ void GLCanvas3D::_render_frame(bool scene_dirty, bool only_init)
     }
 
     // draw overlays
-    _render_overlays();
+    if (!engineering) {
+        _render_overlays();
+        if (m_canvas_type == CanvasView3D && m_gizmos.get_current_type() == GLGizmosManager::Undefined)
+            SupportEngineering::launcher(cnv_size.get_width(), cnv_size.get_height());
+    }
     m_frame_profiler.mark("ui");
 
     const int current_fps = m_render_stats.get_fps_and_reset_if_needed();
@@ -3448,7 +3461,7 @@ void GLCanvas3D::_render_frame(bool scene_dirty, bool only_init)
 
     wxGetApp().plater()->get_mouse3d_controller().render_settings_dialog(*this);
 
-    if (m_canvas_type != ECanvasType::CanvasAssembleView) {
+    if (!engineering && m_canvas_type != ECanvasType::CanvasAssembleView) {
         float right_margin = SLIDER_DEFAULT_RIGHT_MARGIN;
         float bottom_margin = SLIDER_DEFAULT_BOTTOM_MARGIN;
         if (m_canvas_type == ECanvasType::CanvasPreview && m_gcode_viewer.has_data()) { // ORCA only shift position of notifiations when sliders / gcode_viewer exist
@@ -3474,13 +3487,16 @@ void GLCanvas3D::_render_frame(bool scene_dirty, bool only_init)
     m_frame_profiler.mark("imgui end");
 
     if (reuse_scene) {
+        ++m_frame_counts.reused;
         // A reused scene under an unchanged overlay is the frame already on screen.
-        if (signature.has_value() && signature == m_presented_signature)
+        if (signature.has_value() && signature == m_presented_signature) {
+            ++m_frame_counts.unchanged;
             return;
+        }
         m_scene_cache.render(m_background);
     }
 
-    _render_overlay_toolbars();
+    if (!engineering) _render_overlay_toolbars();
     m_frame_profiler.mark("toolbars");
 
     wxGetApp().imgui()->render(draw_data);
@@ -3516,8 +3532,10 @@ void GLCanvas3D::_render_frame(bool scene_dirty, bool only_init)
     // belongs to: on Mesa/X11 that is a fatal BadMatch, not the no-op it is on other platforms. Draws
     // already issued before this point cannot be redirected - only this swap is protected.
     if (m_canvas->IsShownOnScreen() && _set_current()) {
+        PaintTrace presentation("swap_buffers");
         m_canvas->SwapBuffers();
-        ++m_presented_frames;
+        presentation.next("after_swap");
+        ++m_frame_counts.presented;
         m_frame_profiler.mark("swap");
         if (!overlay_tick)
             m_render_stats.increment_fps_counter();
@@ -4889,6 +4907,10 @@ void GLCanvas3D::on_char(wxKeyEvent& evt)
     const bool imgui_claimed = imgui->claim_key_event(evt);
     if (imgui->update_key_data(evt) || imgui_claimed)
         render();
+    if (SupportEngineering::active(this)) {
+        m_dirty = true;
+        return;
+    }
     if (imgui_claimed)
         return;
 
@@ -4988,6 +5010,7 @@ bool GLCanvas3D::handle_shortcut(const KeyChord& chord)
             apply_selection_rotate(angle_z_rad);
     };
     auto step_slider = [this, held](auto&& step) {
+        get_gcode_viewer().resume_gcode_text_following();
         IMSlider* layers = get_gcode_viewer().get_layers_slider();
         IMSlider* moves  = get_gcode_viewer().get_moves_slider();
         step(layers, moves, held != 0 ? 5 : 1);
@@ -5196,6 +5219,8 @@ static bool key_repeats(int key)
 
 static void key_released(int key) { s_keys_down.erase(key); }
 
+const std::set<int>& GLCanvas3D::keys_down() { return s_keys_down; }
+
 void GLCanvas3D::release_held_modifiers()
 {
     for (const int key : { WXK_SHIFT, WXK_CONTROL, WXK_ALT }) {
@@ -5230,6 +5255,16 @@ void GLCanvas3D::on_key(wxKeyEvent& evt)
         imgui->close_top_popup();
     if (imgui->update_key_data(evt) || imgui_claimed)
         render();
+    if (SupportEngineering::active(this)) {
+        if (evt.GetEventType()==wxEVT_KEY_DOWN && !ImGui::GetIO().WantTextInput) {
+            if (evt.CmdDown() && (keyCode=='Z' || keyCode=='Y'))
+                SupportEngineering::route_history(keyCode=='Y' || evt.ShiftDown());
+            else if (keyCode==WXK_ESCAPE && !imgui_claimed)
+                SupportEngineering::cancel_gesture();
+        }
+        m_dirty = true;
+        return;
+    }
     if (!imgui_claimed)
     {
         // Before the gizmos and the selection, which Esc also closes.
@@ -5271,7 +5306,8 @@ void GLCanvas3D::on_key(wxKeyEvent& evt)
 //                    set_cursor(Standard);
                 }
                 else if (keyCode == WXK_CONTROL)
-                    m_dirty = true;
+                    // Ctrl changes only the picking pass's hover, which overlay frames update and the scene cache key tracks.
+                    _set_overlay_as_dirty();
                 else if (m_selection_edit.kind != SelectionEdit::None && keyCode == m_selection_edit.key)
                     finish_selection_edit();
             }
@@ -5295,8 +5331,8 @@ void GLCanvas3D::on_key(wxKeyEvent& evt)
 //                        set_cursor(Cross);
                     }
                 }
-                else if (keyCode == WXK_CONTROL)
-                    m_dirty = true;
+                else if (keyCode == WXK_CONTROL && !m_key_down.repeat)
+                    _set_overlay_as_dirty();
             }
         }
         else return;
@@ -5335,6 +5371,14 @@ void GLCanvas3D::on_mouse_wheel(wxMouseEvent& evt)
     evt.SetY(evt.GetY() * scale);
 #endif
 
+    if (SupportEngineering::active(this)) {
+        if (evt.ButtonDown()) m_canvas->SetFocus();
+        wxGetApp().imgui()->update_mouse_data(evt);
+        m_dirty = true;
+        if (!evt.Moving()) render();
+        return;
+    }
+
     // A marker's details move with the view, so zooming can bring them under the mouse, where the wheel keeps zooming.
     if (wxGetApp().imgui()->update_mouse_data(evt) && !m_center_of_mass.details_hovered()) {
         if (m_canvas_type == CanvasPreview) {
@@ -5343,8 +5387,9 @@ void GLCanvas3D::on_mouse_wheel(wxMouseEvent& evt)
             m_layers_slider->on_mouse_wheel(evt);
             m_moves_slider->on_mouse_wheel(evt);
         }
-        render();
-        m_dirty = true;
+        // ImGui wheel consumers request scene updates when they change the scene.
+        _render_frame(m_dirty || m_extra_frame_requested);
+        wxWakeUpIdle();
         return;
     }
 
@@ -5447,6 +5492,15 @@ void GLCanvas3D::on_fps_overlay_timer(wxTimerEvent& evt)
     m_fps_overlay_tick = true;
     _set_overlay_as_dirty();
     wxWakeUpIdle();
+}
+
+bool GLCanvas3D::has_frame_pending() const
+{
+    if (!m_initialized || !m_enable_render || m_canvas == nullptr || !m_canvas->IsShownOnScreen())
+        return false;
+    // Leaves out m_extra_frame_requested, which on_idle() acts on only after another frame, and the render timer, which
+    // a notification runs until its next change.
+    return m_dirty || m_overlay_dirty || m_preview_settle_pending || wxGetApp().imgui()->requires_extra_frame();
 }
 
 void GLCanvas3D::schedule_extra_frame(int milliseconds)
@@ -5616,6 +5670,14 @@ void GLCanvas3D::on_mouse(wxMouseEvent& evt)
 
     Point pos(evt.GetX(), evt.GetY());
 
+    if (SupportEngineering::active(this)) {
+        if (evt.ButtonDown()) m_canvas->SetFocus();
+        wxGetApp().imgui()->update_mouse_data(evt);
+        m_dirty = true;
+        if (!evt.Moving()) render();
+        return;
+    }
+
     // A press anywhere but the open group list or its button closes the list, whichever part of the canvas takes it.
     if (evt.LeftDown() || evt.LeftDClick() || evt.RightDown()) {
         m_gizmos.close_group_list_unless_at(pos.cast<double>());
@@ -5712,7 +5774,12 @@ void GLCanvas3D::on_mouse(wxMouseEvent& evt)
     if (! evt.Entering() && ! evt.Leaving() && m_mouse.position.x() == -1.0) {
         // Workaround for SPE-832: There seems to be a mouse event sent to the window before evt.Entering()
         m_mouse.position = pos.cast<double>();
-        render();
+        // Color Painting raycasts the event coordinates itself. Drawing here
+        // presents the previous paint state and blocks the incoming press.
+        if (m_gizmos.get_current_type() == GLGizmosManager::MmSegmentation)
+            set_as_dirty();
+        else
+            render();
 #ifdef SLIC3R_DEBUG_MOUSE_EVENTS
 		printf((format_mouse_event_debug_message(evt) + " - OnEnter workaround\n").c_str());
 #endif /* SLIC3R_DEBUG_MOUSE_EVENTS */
@@ -5833,9 +5900,12 @@ void GLCanvas3D::on_mouse(wxMouseEvent& evt)
         // It should be detection of volume change
         // Not only detection of some modifiers !!!
         if (evt.Dragging()) {
-            if (PartPlate *plate = wxGetApp().plater()->get_partplate_list().get_curr_plate())
-                plate->clear_exclusion_volume_intersections();
             GLGizmosManager::EType c = m_gizmos.get_current_type();
+            // Painting leaves the collision geometry in place. Release still
+            // checks the plate cache key if the object's used nozzles changed.
+            if (c != GLGizmosManager::EType::MmSegmentation)
+                if (PartPlate *plate = wxGetApp().plater()->get_partplate_list().get_curr_plate())
+                    plate->clear_exclusion_volume_intersections();
             if (current_printer_technology() == ptFFF &&
                 (fff_print()->config().print_sequence == PrintSequence::ByObject)) {
                 if (can_sequential_clearance_show_in_gizmo())
@@ -6324,7 +6394,9 @@ void GLCanvas3D::on_mouse(wxMouseEvent& evt)
         {
                 click_plate(m_hover_plate_idxs.front(), false, Vec2d::Zero());
         }
-        else if (evt.RightUp() && !is_layers_editing_enabled()) {
+        // A camera gesture in Color Painting ends here, even over the plate or
+        // below the context-menu drag threshold. Keep the object being painted selected.
+        else if (evt.RightUp() && !is_layers_editing_enabled() && m_gizmos.get_current_type() != GLGizmosManager::MmSegmentation) {
             // forces a frame render to ensure that m_hover_volume_idxs is updated even when the user right clicks while
             // the context menu is already shown
             render();
@@ -10053,6 +10125,12 @@ void GLCanvas3D::_render_below_plate_volumes()
             volume->is_modifier || volume->is_wipe_tower || volume->volume_idx() < 0)
             continue;
 
+        // A volume wholly above the clipping plane contributes no ghost
+        // pixels. Avoid submitting its entire original mesh on every frame.
+        const auto &bounds = volume->transformed_bounding_box();
+        if (bounds.defined && bounds.min.z() >= 0.)
+            continue;
+
         volume->set_render_color();
         ColorRGBA color = volume->render_color;
         color.a(0.5f);
@@ -11148,6 +11226,14 @@ void GLCanvas3D::send_layer_ticks_changes()
         wxPostEvent(m_canvas, evt);
         layers_slider->reset_post_tick_event();
     }
+
+    if (const auto line = m_gcode_viewer.take_gcode_line_request()) {
+        if (m_gcode_viewer.navigate_to_gcode_line(*line)) {
+            set_volumes_z_range({layers_slider->GetLowerValueD(), layers_slider->GetHigherValueD()});
+            m_dirty = true;
+            post_event(SimpleEvent(EVT_GLCANVAS_UPDATE));
+        }
+    }
 }
 
 void GLCanvas3D::_render_selection()
@@ -12024,7 +12110,8 @@ void GLCanvas3D::_render_plate_switcher()
     const unsigned version = plater->plate_toolbar_image_version();
     if (m_plate_switcher_version != version || m_plate_switcher_items.size() != size_t(plate_count)) {
         // Only the current plate is edited here; the others are redrawn when their thumbnails go invalid.
-        for (int i = 0; i < plate_count && !plater->is_gcode_3mf(); ++i)
+        // Not while a project loads: the scene is incomplete, and load_project() invalidates them all at its end.
+        for (int i = 0; i < plate_count && !plater->is_gcode_3mf() && !plater->is_loading_project(); ++i)
             plater->update_plate_thumbnails(i, i == plate_list.get_curr_plate_index());
         m_plate_switcher_items.clear();
         for (int i = 0; i < plate_count; ++i) {
@@ -12231,7 +12318,11 @@ static bool render_canvas_menu_item(float sc, const std::string& name, bool enab
 {
     ImGui::Dummy({2.f * sc,0});
     ImGui::SameLine();
-    if (ImGui::BBLMenuItem(("        " + _u8L(name)).c_str(), nullptr, false, enable, ImGui::CalcTextSize(_u8L(name).c_str()).y))
+    const std::string label   = _u8L(name);
+    const bool clicked = ImGui::BBLMenuItem(("        " + label).c_str(), nullptr, false, enable, ImGui::CalcTextSize(label.c_str()).y);
+    // Reports the eye's state as the item's check mark for automation.
+    wxGetApp().imgui()->record_named_item(label, nullptr, condition ? 1 : 0);
+    if (clicked)
         action();
     const bool hovered = ImGui::IsItemHovered();
     ImGui::SameLine(12.f * sc);
@@ -12269,6 +12360,7 @@ void GLCanvas3D::_render_canvas_toolbar()
     // ORCA: auto resize, otherwise the window keeps its first size after toggling the zoom button
     imgui.begin(_L("Canvas Toolbar"), ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoMove |
                                            ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_AlwaysAutoResize);
+    imgui.name_window("Canvas Toolbar");
 
     // Section view, on top so its panel opens above the toolbar.
     const bool  section_view = is_section_view_active();
@@ -12279,7 +12371,10 @@ void GLCanvas3D::_render_canvas_toolbar()
         (m_is_dark ? GLGizmosManager::MENU_ICON_NAME::IC_CANVAS_SECTION_ACTIVE_DARK_HOVER : GLGizmosManager::MENU_ICON_NAME::IC_CANVAS_SECTION_ACTIVE_HOVER) :
         (m_is_dark ? GLGizmosManager::MENU_ICON_NAME::IC_CANVAS_SECTION_DARK_HOVER        : GLGizmosManager::MENU_ICON_NAME::IC_CANVAS_SECTION_HOVER));
 
-    if (ImGui::ImageButton3(s_normal_id, s_hover_id, btn_size)) {
+    const bool section_clicked = ImGui::ImageButton3(s_normal_id, s_hover_id, btn_size);
+    // Checked while its panel is open, which is what a click toggles.
+    imgui.record_named_item("Section view", "button", m_section_view->panel_open ? 1 : 0);
+    if (section_clicked) {
         m_section_view->panel_open = !m_section_view->panel_open;
         if (m_section_view->panel_open && !section_view)
             set_section_view_ratio(SECTION_VIEW_START_RATIO);
@@ -12300,7 +12395,9 @@ void GLCanvas3D::_render_canvas_toolbar()
         ImTextureID z_normal_id = m_gizmos.get_icon_texture_id(m_is_dark ? GLGizmosManager::MENU_ICON_NAME::IC_CANVAS_ZOOM_DARK       : GLGizmosManager::MENU_ICON_NAME::IC_CANVAS_ZOOM);
         ImTextureID z_hover_id  = m_gizmos.get_icon_texture_id(m_is_dark ? GLGizmosManager::MENU_ICON_NAME::IC_CANVAS_ZOOM_DARK_HOVER : GLGizmosManager::MENU_ICON_NAME::IC_CANVAS_ZOOM_HOVER);
 
-        if (ImGui::ImageButton3(z_normal_id, z_hover_id, btn_size)) {
+        const bool zoom_clicked = ImGui::ImageButton3(z_normal_id, z_hover_id, btn_size);
+        imgui.record_named_item("Zoom to fit");
+        if (zoom_clicked) {
 #ifdef SLIC3R_CAD
             // The Design tab selects and sketches outside the canvas's selection and volumes, so
             // it names what to frame. Framed along the current view, which is often square to a
@@ -12336,7 +12433,9 @@ void GLCanvas3D::_render_canvas_toolbar()
     ImTextureID m_normal_id = m_gizmos.get_icon_texture_id(m_is_dark ? GLGizmosManager::MENU_ICON_NAME::IC_CANVAS_MENU_DARK       : GLGizmosManager::MENU_ICON_NAME::IC_CANVAS_MENU);
     ImTextureID m_hover_id  = m_gizmos.get_icon_texture_id(m_is_dark ? GLGizmosManager::MENU_ICON_NAME::IC_CANVAS_MENU_DARK_HOVER : GLGizmosManager::MENU_ICON_NAME::IC_CANVAS_MENU_HOVER);
 
-    if (ImGui::ImageButton3(m_normal_id, m_hover_id, btn_size)) {
+    const bool menu_clicked = ImGui::ImageButton3(m_normal_id, m_hover_id, btn_size);
+    imgui.record_named_item("Canvas menu");
+    if (menu_clicked) {
         if(!ImGui::IsPopupOpen("CanvasToolbarMenu"))
             ImGui::OpenPopup("CanvasToolbarMenu");
     }
@@ -12350,6 +12449,7 @@ void GLCanvas3D::_render_canvas_toolbar()
     // ORCA: set position every frame so the menu follows its button on resize
     ImGui::SetNextWindowPos(ImVec2(pos[0] + padding.x + btn_size.x + spacing.x, pos[1] - padding.y), ImGuiCond_Always, ImVec2(0, 1)); // pivot bottom-left
     if (ImGui::BeginPopup("CanvasToolbarMenu", ImGuiWindowFlags_NoMove)) {
+        imgui.name_window("Canvas menu");
         ImGui::PushItemFlag(ImGuiItemFlags_SelectableDontClosePopup, true);
 
         Plater*    p   = wxGetApp().plater();
@@ -12513,6 +12613,7 @@ void GLCanvas3D::_render_preview_toolbar()
 
     imgui.begin(std::string("##PreviewToolbar"), ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoMove |
                                                  ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_AlwaysAutoResize);
+    imgui.name_window("Preview Toolbar");
 
     // One layer mode
     IMSlider*   layers_slider = m_gcode_viewer.get_layers_slider();
@@ -12524,7 +12625,9 @@ void GLCanvas3D::_render_preview_toolbar()
         (m_is_dark ? GLGizmosManager::MENU_ICON_NAME::IC_CANVAS_ONE_LAYER_ACTIVE_DARK_HOVER : GLGizmosManager::MENU_ICON_NAME::IC_CANVAS_ONE_LAYER_ACTIVE_HOVER) :
         (m_is_dark ? GLGizmosManager::MENU_ICON_NAME::IC_CANVAS_ONE_LAYER_DARK_HOVER        : GLGizmosManager::MENU_ICON_NAME::IC_CANVAS_ONE_LAYER_HOVER));
 
-    if (ImGui::ImageButton3(l_normal_id, l_hover_id, btn_size)) {
+    const bool one_layer_clicked = ImGui::ImageButton3(l_normal_id, l_hover_id, btn_size);
+    imgui.record_named_item("One layer mode", "button", one_layer ? 1 : 0);
+    if (one_layer_clicked) {
         layers_slider->switch_one_layer_mode();
     } else if (ImGui::IsItemHovered()) {
         imgui.tooltip(_L("One layer mode"), ImGui::GetFontSize() * 20.0f);
@@ -12536,7 +12639,9 @@ void GLCanvas3D::_render_preview_toolbar()
     ImTextureID m_hover_id  = m_gizmos.get_icon_texture_id(m_is_dark ? GLGizmosManager::MENU_ICON_NAME::IC_CANVAS_MENU_DARK_HOVER : GLGizmosManager::MENU_ICON_NAME::IC_CANVAS_MENU_HOVER);
 
     // Preview menu, opens on the left side of its button
-    if (ImGui::ImageButton3(m_normal_id, m_hover_id, btn_size)) {
+    const bool menu_clicked = ImGui::ImageButton3(m_normal_id, m_hover_id, btn_size);
+    imgui.record_named_item("Preview menu");
+    if (menu_clicked) {
         if (!ImGui::IsPopupOpen("PreviewToolbarMenu"))
             ImGui::OpenPopup("PreviewToolbarMenu");
     }
@@ -12551,6 +12656,7 @@ void GLCanvas3D::_render_preview_toolbar()
     // Set position every frame so the menu follows its button on resize
     ImGui::SetNextWindowPos(ImVec2(pos.x - padding.x - btn_size.x - spacing, pos.y - padding.y), ImGuiCond_Always, ImVec2(1, 1)); // pivot bottom-right
     if (ImGui::BeginPopup("PreviewToolbarMenu", ImGuiWindowFlags_NoMove)) {
+        imgui.name_window("Preview menu");
         ImGui::PushItemFlag(ImGuiItemFlags_SelectableDontClosePopup, true);
 
         Plater*    p   = wxGetApp().plater();
@@ -14063,8 +14169,8 @@ void GLCanvas3D::_set_warning_notification(EWarning warning, bool state)
                     try_pop_up_before_slice(false, plater, partplate, true); // ignore the return value
                     return false;
                 };
-                // Only Bambu printers can regroup; without the link the callback is unreachable.
-                const std::string regroup = wxGetApp().preset_bundle->is_bbl_vendor() ? _u8L("Click here to regroup") : "";
+                // Only printers that show the filament map dialog can regroup; without the link the callback is unreachable.
+                const std::string regroup = selected_printer_shows_filament_map() ? _u8L("Click here to regroup") : "";
                 notification_manager.push_slicing_customize_error_notification(NotificationType::BBLFilamentPrintableError, NotificationLevel::ErrorNotificationLevel, text,  regroup, callback);
             }
             else

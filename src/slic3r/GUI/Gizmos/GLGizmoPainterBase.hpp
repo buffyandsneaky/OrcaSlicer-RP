@@ -47,12 +47,19 @@ public:
     explicit TriangleSelectorGUI(const TriangleMesh& mesh, float edge_limit = 0.6f)
         : TriangleSelector(mesh, edge_limit) {}
     virtual ~TriangleSelectorGUI() = default;
+    EnforcerBlockerType filament_at(int original, const Vec3f &hit) const {
+        const int leaf = select_unsplit_triangle(hit, original);
+        return leaf < 0 ? EnforcerBlockerType::NONE : m_triangles[leaf].get_state();
+    }
+    const Vec3f &original_normal(int face) const { return m_face_normals[face]; }
 
     virtual void render(ImGuiWrapper* imgui, const Transform3d& matrix);
     // The seed-fill contour alone, as render() last built it - for a gizmo that draws over the selector
     // and has to put the contour back on top.
     void         render_paint_contour(const Transform3d& matrix);
     //void         render(const Transform3d& matrix) { this->render(nullptr, matrix); }
+    enum class OutsideRegion { Lock, Dim, Hide };
+    OutsideRegion outside_region = OutsideRegion::Lock;
     void         set_wireframe_needed(bool need_wireframe) { m_need_wireframe = need_wireframe; }
     bool         get_wireframe_needed() { return m_need_wireframe; }
 
@@ -98,6 +105,24 @@ protected:
 
 // BBS
 struct TrianglePatch {
+    enum class Surface { All, Selected, Outside };
+    Surface surface = Surface::All;
+    size_t page = 0;
+    // Consecutive originals are emitted in order in a normal paint batch.
+    struct DrawSpan { size_t block; GLint first; GLsizei count; };
+    std::vector<DrawSpan> spans;
+    struct DrawRanges {
+        size_t first_block, end_block;
+        bool viewport;
+        std::vector<GLint> first;
+        std::vector<GLsizei> count;
+    };
+    std::vector<DrawRanges> draw_ranges;
+    bool ranges_dirty = true;
+    bool locked = false;
+    size_t vertex_capacity = 0;
+    size_t index_capacity = 0;
+    bool upload_pending = true;
     std::vector<float>  patch_vertices;
     std::vector<int> triangle_indices;
     std::vector<int> facet_indices;
@@ -113,16 +138,25 @@ class TriangleSelectorPatch : public TriangleSelectorGUI {
 public:
     explicit TriangleSelectorPatch(const TriangleMesh& mesh, const std::vector<ColorRGBA> ebt_colors, float edge_limit = 0.6f)
         : TriangleSelectorGUI(mesh, edge_limit), m_ebt_colors(ebt_colors) {}
+    ~TriangleSelectorPatch() override;
     // ORCA: a selector drawn with the brush colors of the color set
     explicit TriangleSelectorPatch(const TriangleMesh& mesh, float edge_limit = 0.6f)
         : TriangleSelectorGUI(mesh, edge_limit) {}
-    virtual ~TriangleSelectorPatch() = default;
 
     // Render current selection. Transformation matrices are supposed
     // to be already set.
     void render(ImGuiWrapper* imgui, const Transform3d& matrix) override;
     // TriangleSelector.m_triangles => m_gizmo_scene.triangle_patches
-    void update_triangles_per_type();
+    void update_triangles_per_type(bool full);
+    struct RenderStats {
+        size_t pages = 0, upload_bytes = 0, rebuilt_originals = 0;
+        const char *stage = "Initial construction";
+        size_t revision = 0;
+        double geometry_ms = 0., upload_ms = 0.;
+    };
+    static constexpr size_t draw_block_size = 16;
+    void set_draw_view(FacetMask blocks, const Matrix4d &clip_from_local, const std::shared_ptr<const FacetMask> &region);
+    const RenderStats &render_stats() const { return m_render_stats; }
     // m_gizmo_scene.triangle_patches => TriangleSelector.m_triangles
     void update_selector_triangles();
     void update_triangles_per_patch();
@@ -166,7 +200,7 @@ protected:
     [[nodiscard]] inline bool has_VBOs(size_t triangle_indices_idx) const
     {
         assert(triangle_indices_idx < this->m_triangle_patches.size());
-        return this->m_triangle_indices_VBO_ids[triangle_indices_idx] != 0;
+        return this->m_vertices_VBO_ids[triangle_indices_idx] != 0;
     }
 
     //std::vector<float>          m_patch_vertices;
@@ -186,10 +220,27 @@ protected:
     std::vector<ColorRGBA> m_ebt_colors;
 
     bool                        m_filter_state = false;
+    struct PageBuffers {
+        enum Coverage { Empty, Partial, Complete };
+        Coverage coverage = Empty;
+        std::array<std::vector<int>, 3> by_surface;
+        // Cold pages keep a single batch per material. After a local edit,
+        // each tile of that page can be rebuilt and uploaded independently.
+        std::vector<std::vector<int>> tiles;
+    };
+    std::vector<PageBuffers> m_page_buffers;
+    std::shared_ptr<const FacetMask> m_render_region;
+    OutsideRegion m_render_outside = OutsideRegion::Lock;
+    bool m_render_wireframe = false;
+    bool m_render_filter = false;
+    RenderStats m_render_stats;
 
 private:
     void update_render_data();
-    void render(int buffer_idx, bool show_wireframe=false);
+    void render(int buffer_idx, bool show_wireframe, const TrianglePatch::DrawRanges *ranges, GLint position_id, GLint barycentric_id);
+    FacetMask m_draw_blocks;
+    Matrix4d m_draw_projection = Matrix4d::Identity();
+    std::weak_ptr<const FacetMask> m_draw_region;
 };
 
 
@@ -325,6 +376,7 @@ protected:
     GLModel m_circle;
     Vec2d m_old_center{ Vec2d::Zero() };
     float m_old_cursor_radius{ 0.0f };
+    float m_circle_zoom = -1.f;
     static constexpr float SmartFillAngleMin  = 0.0f;
     static constexpr float SmartFillAngleMax  = 90.f;
     static constexpr float SmartFillAngleStep = 1.f;
@@ -344,6 +396,14 @@ protected:
     // It is used to detect when the mouse has moved from one volume to another one.
     int      m_seed_fill_last_mesh_id     = -1;
 
+    struct SmartFillStroke {
+        std::shared_ptr<const TriangleSelector::FacetMask> region;
+        EnforcerBlockerType state;
+        float angle;
+        TriangleSelector::FacetMask completed;
+    };
+    std::optional<SmartFillStroke> m_smart_fill_stroke;
+
     enum class Button {
         None,
         Left,
@@ -362,15 +422,23 @@ protected:
 
     // True while a paint or erase stroke is under way.
     bool is_painting() const { return m_button_down != Button::None; }
+    void cancel_open_stroke() { m_button_down = Button::None; m_last_mouse_click.setZero(); }
 
 private:
     std::vector<std::vector<ProjectedMousePosition>> get_projected_mouse_positions(const Vec2d &mouse_position, double resolution, const std::vector<Transform3d> &trafo_matrices) const;
 
     std::vector<ProjectedHeightRange> get_projected_height_range(const Vec2d& mouse_position, double resolution, const std::vector<const ModelVolume*>& part_volumes, const std::vector<Transform3d>& trafo_matrices) const;
 
+protected:
+    const Camera *m_replay_camera = nullptr;
+    const Camera &paint_camera() const;
+    bool press_hits_visible_surface(const Vec2d &mouse);
+    bool pick_original(const Vec2d &mouse, int &volume, int &face, Vec3f &hit) const;
+    void invalidate_paint_hit() { m_rr.mouse_position = Vec2d(-1e9, -1e9); }
     bool is_mesh_point_clipped(const Vec3d& point, const Transform3d& trafo) const;
     // World transforms of the model parts, in mo->volumes order.
     std::vector<Transform3d> mesh_trafo_matrices() const;
+private:
     void update_raycast_cache(const Vec2d& mouse_position,
                               const Camera& camera,
                               const std::vector<Transform3d>& trafo_matrices) const;
@@ -392,7 +460,12 @@ private:
         int mesh_id;
         Vec3f hit;
         size_t facet;
+        bool hit_surface = false;
     };
+    RaycastResult cast_paint_ray(const Vec2d &mouse_position, const Camera &camera,
+                                 const std::vector<Transform3d> &trafo_matrices, bool restrict_to_region) const;
+    mutable Matrix4d m_region_camera = Matrix4d::Zero();
+    mutable std::array<int, 4> m_region_viewport{};
     mutable RaycastResult m_rr = {Vec2d::Zero(), -1, Vec3f::Zero(), 0};
 
     // BBS

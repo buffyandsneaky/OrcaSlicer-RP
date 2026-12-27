@@ -708,6 +708,9 @@ bool GLGizmosManager::is_dragging() const
     if (! m_enabled || m_current == Undefined)
         return false;
 
+    if (m_current == MmSegmentation &&
+        static_cast<const GLGizmoMmuSegmentation &>(*m_gizmos[m_current]).is_dragging_region())
+        return true;
     return m_gizmos[m_current]->is_dragging();
 }
 

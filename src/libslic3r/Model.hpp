@@ -1,6 +1,7 @@
 #ifndef slic3r_Model_hpp_
 #define slic3r_Model_hpp_
 
+#include <mutex>
 #include "BoundingBox.hpp"
 #include "Polygon.hpp"
 #include "Semver.hpp"
@@ -782,13 +783,44 @@ enum class En3mfType : int {
     From_Other
 };
 
+// Original-triangle pages are immutable once published. Model copies and consecutive
+// history entries share each unchanged page, including its subdivision bitstream.
+struct FacetPaintPage {
+    TriangleSelector::TriangleSplittingData data;
+    size_t memsize() const {
+        return sizeof(*this) + data.triangles_to_split.capacity() * sizeof(TriangleSelector::TriangleBitStreamMapping)
+            + (data.bitstream.capacity() + data.used_states.capacity()) / 8;
+    }
+    size_t release_optional() { return 0; }
+    void restore_optional() {}
+    template<class Archive> void serialize(Archive &ar) { ar(data); }
+};
+
+class FacetPaintRevision {
+public:
+    using Pages = std::vector<std::shared_ptr<const FacetPaintPage>>;
+    explicit FacetPaintRevision(Pages pages);
+    const Pages pages;
+    size_t painted_roots = 0;
+    std::vector<bool> used_states;
+    const TriangleSelector::TriangleSplittingData &flat() const;
+private:
+    mutable std::once_flag m_flat_once;
+    mutable TriangleSelector::TriangleSplittingData m_flat;
+};
+
 class FacetsAnnotation final : public ObjectWithTimestamp {
 public:
     // Assign the content if the timestamp differs, don't assign an ObjectID.
-    void assign(const FacetsAnnotation &rhs) { if (! this->timestamp_matches(rhs)) { m_data = rhs.m_data; this->copy_timestamp(rhs); } }
-    void assign(FacetsAnnotation &&rhs) { if (! this->timestamp_matches(rhs)) { m_data = std::move(rhs.m_data); this->copy_timestamp(rhs); } }
-    const TriangleSelector::TriangleSplittingData &get_data() const noexcept { return m_data; }
-    void set_data(TriangleSelector::TriangleSplittingData &&data) { m_data = std::move(data); this->touch(); }
+    void assign(const FacetsAnnotation &rhs) { if (! this->timestamp_matches(rhs)) { m_data = rhs.m_data; m_pages = rhs.m_pages; this->copy_timestamp(rhs); } }
+    void assign(FacetsAnnotation &&rhs) { if (! this->timestamp_matches(rhs)) { m_data = std::move(rhs.m_data); m_pages = std::move(rhs.m_pages); this->copy_timestamp(rhs); } }
+    const TriangleSelector::TriangleSplittingData &get_data() const { return m_pages ? m_pages->flat() : m_data; }
+    const std::vector<bool> &used_states() const { return m_pages ? m_pages->used_states : m_data.used_states; }
+    size_t painted_roots() const { return m_pages ? m_pages->painted_roots : m_data.triangles_to_split.size(); }
+    const std::shared_ptr<const FacetPaintRevision> &paint_revision() const { return m_pages; }
+    void prepare_paint_pages(size_t original_triangles);
+    bool set_paint_pages(const TriangleSelector &selector);
+    void set_data(TriangleSelector::TriangleSplittingData &&data) { m_pages.reset(); m_data = std::move(data); this->touch(); }
     bool set(const TriangleSelector& selector);
     indexed_triangle_set get_facets(const ModelVolume& mv, EnforcerBlockerType type) const;
     // BBS
@@ -806,7 +838,7 @@ public:
     void                 remap_states(const ModelVolume &mv, const EnforcerBlockerStateMap &state_map);
     indexed_triangle_set get_facets_strict(const ModelVolume& mv, EnforcerBlockerType type) const;
     bool has_facets(const ModelVolume& mv, EnforcerBlockerType type) const;
-    bool empty() const { return m_data.triangles_to_split.empty(); }
+    bool empty() const { return painted_roots() == 0; }
 
     // Following method clears the config and increases its timestamp, so the deleted
     // state is considered changed from perspective of the undo/redo stack.
@@ -844,10 +876,26 @@ private:
 
     template<class Archive> void serialize(Archive &ar)
     {
-        ar(cereal::base_class<ObjectWithTimestamp>(this), m_data);
+        ar(cereal::base_class<ObjectWithTimestamp>(this));
+        bool paged = bool(m_pages);
+        ar(paged);
+        if constexpr (Archive::is_loading::value) {
+            m_pages.reset();
+            m_data = {};
+            if (paged) {
+                FacetPaintRevision::Pages pages;
+                ar(pages);
+                m_pages = std::make_shared<FacetPaintRevision>(std::move(pages));
+            } else
+                ar(m_data);
+        } else if (paged)
+            ar(m_pages->pages);
+        else
+            ar(m_data);
     }
 
     TriangleSelector::TriangleSplittingData m_data;
+    std::shared_ptr<const FacetPaintRevision> m_pages;
 
     // To access set_new_unique_id() when copy / pasting a ModelVolume.
     friend class ModelVolume;

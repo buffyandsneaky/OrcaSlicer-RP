@@ -13,6 +13,8 @@
 
 #include <array>
 #include <cassert>
+#include <boost/dynamic_bitset.hpp>
+#include <cstdint>
 #include <cfloat>
 #include "libslic3r/AnyPtr.hpp"
 #include "libslic3r/libslic3r.h"
@@ -194,9 +196,16 @@ public:
         Vec3f& normal, // normal of the triangle that was hit
         const ClippingPlane* clipping_plane = nullptr, // clipping plane (if active)
         size_t* facet_idx = nullptr, // index of the facet hit
-        bool sinking_limit = true
+        bool sinking_limit = true,
+        const boost::dynamic_bitset<std::uint64_t> *paint_region = nullptr,
+        bool hide_outside_region = false
     ) const;
     
+    bool hit_from_world_ray(Vec3d point, Vec3d direction, const Transform3d &trafo,
+                            Vec3f &position, Vec3f &normal, const ClippingPlane *clip,
+                            size_t *facet, bool sinking_limit,
+                            const boost::dynamic_bitset<std::uint64_t> *region, bool hide_outside) const;
+
     const AABBMesh &get_aabb_mesh() const { return m_emesh; }
 
     // Given a point and direction in world coords, returns whether the respective line

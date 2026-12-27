@@ -1,4 +1,6 @@
+#include "libslic3r/VirtualPrinter.hpp"
 #include "MainFrame.hpp"
+#include "SupportEngineering.hpp"
 #include "ToolbarCustomizeDialog.hpp"
 #include "slic3r/plugin/host/PluginPages.hpp"
 
@@ -16,6 +18,7 @@
 #include "slic3r/GUI/GLToolbar.hpp"
 #include "libslic3r/Preset.hpp"
 #include <functional>
+#include <chrono>
 #include <memory>
 #include <set>
 #include <wx/busycursor.h>
@@ -123,6 +126,7 @@
 #include "../Utils/PrintHost.hpp"
 
 #include "GUI_App.hpp"
+#include "FilamentMapPanel.hpp"
 #include "Mcp/AutomationRuntime.hpp"
 #include "ImGuiWrapper.hpp"
 #include "OpenGLManager.hpp"
@@ -1540,6 +1544,8 @@ void MainFrame::update_title_colour_after_set_title()
 
 void MainFrame::show_option(bool show)
 {
+    if (m_filament_group_btn && update_filament_group_btn(show)) // ORCA
+        Layout();
     if (!show) {
         if (m_slice_btn->IsShown()) {
             m_slice_btn->Hide();
@@ -1762,6 +1768,16 @@ void MainFrame::init_tabpanel() {
 
 // SoftFever
 void MainFrame::show_device(bool should_use_native) {
+    if (virtual_printer()) {
+        for (wxWindow *page : std::initializer_list<wxWindow*>{m_monitor_page, m_printer_view_page, m_multi_machine_page, m_calibration_page}) {
+            const int pos = page ? m_tabpanel->FindPage(page) : wxNOT_FOUND;
+            if (pos != wxNOT_FOUND) {
+                page->Hide();
+                m_tabpanel->RemovePage(pos);
+            }
+        }
+        return;
+    }
     auto idx = -1;
 
     const bool use_printer_agents = wxGetApp().app_config->get_bool("use_printer_agents");
@@ -1870,14 +1886,28 @@ bool MainFrame::is_prepare_or_preview_tab() const
     return tab == TAB_ID_PREPARE || tab == TAB_ID_PREVIEW;
 }
 
+bool MainFrame::update_filament_group_btn(bool allowed)
+{
+    const bool show = allowed && filament_group_popup_available();
+    if (show == m_filament_group_btn->IsShown())
+        return false;
+    if (!show && m_filament_group_popup->IsShown())
+        m_filament_group_popup->Dismiss();
+    m_filament_group_btn->Show(show);
+    return true;
+}
+
 void MainFrame::fit_tab_labels()
 {
-    if (!m_tabpanel || !m_slice_option_btn || !m_recording) // ignore layout change while the side tools are not built
+    if (!m_tabpanel || !m_slice_option_btn || !m_filament_group_btn || !m_recording) // ignore layout change while the side tools are not built
         return;
 
     auto* ctrl  = m_tabpanel->GetBtnsListCtrl();
     auto* sizer = ctrl->GetBtnsSizer();
     int   count = sizer->GetItemCount();
+
+    // The filament grouping button shows for printers that use filament grouping (this runs on printer change).
+    update_filament_group_btn(m_slice_btn->IsShown());
 
     // Restore all
     for (size_t i = 1; i < count; ++i)
@@ -1885,8 +1915,10 @@ void MainFrame::fit_tab_labels()
     m_tabpanel->Refresh();
     Layout();
 
-    // The side tools start at the REC pill while it shows, else at the slice button's dropdown.
+    // The side tools start at the REC pill while it shows, else at the filament grouping button, else at the slice button's dropdown.
     const wxWindow* side = m_slice_option_btn;
+    if (m_filament_group_btn->IsShown())
+        side = m_filament_group_btn;
     if (m_recording->IsShown())
         side = m_recording;
 
@@ -2412,6 +2444,10 @@ wxBoxSizer* MainFrame::create_side_tools()
 
     m_slice_btn = new SideButton(slice_panel, _L("Slice plate"), "");
     m_slice_option_btn = new SideButton(slice_panel, "", "sidebutton_dropdown", 0, 14);
+    m_filament_group_btn = new Button(slice_panel, "", "filament_group_saving", 0, 15); // ORCA
+    m_filament_group_btn->SetStyle(ButtonStyle::Confirm, ButtonType::Circle);
+    m_filament_group_btn->SetCanFocus(false);
+    m_filament_group_btn->Hide(); // update_filament_group_btn() shows it
     m_print_btn = new SideButton(print_panel, _L("Print plate"), "");
     m_print_option_btn = new SideButton(print_panel, "", "sidebutton_dropdown", 0, 14);
 
@@ -2424,6 +2460,7 @@ wxBoxSizer* MainFrame::create_side_tools()
     }
 
     auto slice_sizer = new wxBoxSizer(wxHORIZONTAL);
+    slice_sizer->Add(m_filament_group_btn, 0, wxRIGHT | wxALIGN_CENTER_VERTICAL, FromDIP(15)); // ORCA
     slice_sizer->Add(m_slice_option_btn, 0, wxRIGHT | wxALIGN_CENTER_VERTICAL, FromDIP(1));
     slice_sizer->Add(m_slice_btn, 0, wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(1));
     slice_panel->SetSizer(slice_sizer);
@@ -2447,57 +2484,53 @@ wxBoxSizer* MainFrame::create_side_tools()
 
     sizer->Layout();
 
-    m_filament_group_popup = new FilamentGroupPopup(m_slice_btn);
+    // ORCA: the popup opens from m_filament_group_btn on a click, not on hovering the slice button
+    m_filament_group_popup = new FilamentGroupPopup(m_filament_group_btn);
 
-    auto try_hover_pop_up = [this]() {
-#ifdef __APPLE__
-        if (!IsActive()) {
+    auto popup_hidden_at = std::make_shared<std::chrono::steady_clock::time_point>();
+    m_filament_group_popup->Bind(wxEVT_SHOW, [popup_hidden_at](wxShowEvent& event) {
+        if (!event.IsShown())
+            *popup_hidden_at = std::chrono::steady_clock::now();
+        event.Skip();
+    });
+    m_filament_group_btn->Bind(wxEVT_LEFT_DOWN, [this, popup_hidden_at](wxMouseEvent&) {
+        // Ignore the click that just closed the popup: it is passed on to the button
+        if (std::chrono::steady_clock::now() - *popup_hidden_at < std::chrono::milliseconds(200))
             return;
+        if (!m_filament_group_popup->CloseOnToggle())
+            m_filament_group_popup->PopupBelow(m_filament_group_btn, m_plater, m_plater->get_partplate_list().get_curr_plate(),
+                                               m_slice_select == eSliceAll);
+    });
+    // The icon and tooltip follow the current plate's mode, which also changes from the plate's grouping dialog and on plate switches.
+    m_filament_group_btn->Bind(wxEVT_UPDATE_UI, [this, shown_mode = -1](wxUpdateUIEvent& event) mutable {
+        event.Skip();
+        const PartPlate* plate = m_filament_group_btn->IsShown() ? m_plater->get_partplate_list().get_curr_plate() : nullptr;
+        if (!plate)
+            return;
+        const FilamentMapMode mode = plate->get_real_filament_map_mode(wxGetApp().preset_bundle->project_config);
+        if (mode != shown_mode) {
+            shown_mode             = mode;
+            const bool convenience = mode == fmmAutoForMatch;
+            const bool custom      = mode == fmmManual || mode == fmmNozzleManual;
+            m_filament_group_btn->SetIcon(convenience ? "filament_group_convenience" : custom ? "filament_group_custom" : "filament_group_saving");
+            m_filament_group_btn->SetToolTip(convenience ? _L("Convenience Mode") : custom ? _L("Custom Mode") : _L("Filament-Saving Mode"));
         }
-#endif
-        wxPoint pos = m_slice_btn->ClientToScreen(wxPoint(0, 0));
-        pos.y += m_slice_btn->GetRect().height * 1.25;
-        pos.x -= (m_slice_option_btn->GetRect().width + FromDIP(380) * 0.6);
-        auto curr_plate = this->m_plater->get_partplate_list().get_curr_plate();
-        m_filament_group_popup->SetPosition(pos);
-        m_filament_group_popup->tryPopup(m_plater, curr_plate, m_slice_select == eSliceAll);
-        };
-
-#ifndef __linux__
-// in linux plateform, the pop up will taker over the mouse event and make the slice button cannot handle click event
-    // this pannel is used to trigger hover when button is disabled
-    slice_panel->Bind(wxEVT_ENTER_WINDOW, [this,try_hover_pop_up](auto& event) {
-        if(!m_slice_option_pop_up || !m_slice_option_pop_up->IsShown())
-            try_hover_pop_up();
-        });
-
-    slice_panel->Bind(wxEVT_LEAVE_WINDOW, [this](auto& event) {
-        m_filament_group_popup->tryClose();
-        });
-
-    m_slice_btn->Bind(wxEVT_ENTER_WINDOW, [this, try_hover_pop_up](auto& event) {
-        if (!m_slice_option_pop_up || !m_slice_option_pop_up->IsShown())
-            try_hover_pop_up();
-        });
-
-    m_slice_btn->Bind(wxEVT_LEAVE_WINDOW, [this](auto& event) {
-        m_filament_group_popup->tryClose();
-        });
-#endif
+    });
 
     m_slice_btn->Bind(wxEVT_BUTTON, [this](wxCommandEvent& event)
         {
 
             //this->m_plater->select_view_3D("Preview");
             m_plater->exit_gizmo();
+            auto curr_plate = m_plater->get_partplate_list().get_curr_plate();
+            // ORCA: before update(), so the slice uses the new mode
+            fall_back_from_convenience_mode(m_plater, curr_plate, m_slice_select == eSliceAll);
             m_plater->update(true, true);
 
             bool slice = true;
 
-            auto curr_plate = m_plater->get_partplate_list().get_curr_plate();
             #ifdef __linux__
-                PresetBundle* preset = wxGetApp().preset_bundle;
-                bool force_show_fila_group_dlg        = (preset && preset->is_bbl_vendor() && preset->get_printer_extruder_count() == 2);
+                bool force_show_fila_group_dlg        = selected_printer_shows_filament_map();
                 slice = try_pop_up_before_slice(m_slice_select == eSliceAll, m_plater, curr_plate, force_show_fila_group_dlg);
             #else
                 slice = try_pop_up_before_slice(m_slice_select == eSliceAll, m_plater, curr_plate, false);
@@ -2674,6 +2707,8 @@ bool MainFrame::get_enable_print_status()
 
 bool MainFrame::print_action_enabled(PrintSelectType action)
 {
+    if (virtual_printer() && action != eExportGcode && action != eExportSlicedFile && action != eExportAllSlicedFile)
+        return false;
     bool enable = true;
 
     PartPlateList &part_plate_list = m_plater->get_partplate_list();
@@ -2876,6 +2911,7 @@ void MainFrame::on_dpi_changed(const wxRect& suggested_rect)
     m_slice_btn->Rescale();
     m_print_btn->Rescale();
     m_slice_option_btn->Rescale();
+    m_filament_group_btn->Rescale(); // ORCA
     m_print_option_btn->Rescale();
 
     // update Plater
@@ -3410,6 +3446,7 @@ void MainFrame::init_menubar_as_editor()
 #ifdef SLIC3R_CAD
                 if (DesignPanel* dp = shown_design_panel()) { dp->menu_undo_redo(false); return; }
 #endif
+                if (SupportEngineering::route_history(false)) return;
                 m_plater->undo(); },
             "menu_undo", nullptr, [this](){
                 if (focused_code_editor() != nullptr)
@@ -3417,6 +3454,7 @@ void MainFrame::init_menubar_as_editor()
 #ifdef SLIC3R_CAD
                 if (DesignPanel* dp = shown_design_panel()) return dp->menu_can_undo_redo(false);
 #endif
+                if (SupportEngineering::owns_history()) return SupportEngineering::can_history(false);
                 return m_plater->can_undo(); }, this);
         // BBS redo
         append_shortcut_item(editMenu, Shortcut::Redo, true, _L("Redo"),
@@ -3426,6 +3464,7 @@ void MainFrame::init_menubar_as_editor()
 #ifdef SLIC3R_CAD
                 if (DesignPanel* dp = shown_design_panel()) { dp->menu_undo_redo(true); return; }
 #endif
+                if (SupportEngineering::route_history(true)) return;
                 m_plater->redo(); },
             "menu_redo", nullptr, [this](){
                 if (focused_code_editor() != nullptr)
@@ -3433,6 +3472,7 @@ void MainFrame::init_menubar_as_editor()
 #ifdef SLIC3R_CAD
                 if (DesignPanel* dp = shown_design_panel()) return dp->menu_can_undo_redo(true);
 #endif
+                if (SupportEngineering::owns_history()) return SupportEngineering::can_history(true);
                 return m_plater->can_redo(); }, this);
         editMenu->AppendSeparator();
         // BBS Cut TODO
@@ -4946,7 +4986,7 @@ void MainFrame::refresh_printer_url()
                     machine = machines.begin()->second;
             }
             if (machine && !machine->get_dev_ip().empty())
-                cfg.opt_string("print_host") = machine->get_dev_ip();
+                cfg.opt_string("print_host") = machine->get_web_ui_host();
         }
     }
     wxString url = from_u8(PrintHost::get_print_host_webui(&cfg));

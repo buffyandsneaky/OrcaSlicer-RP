@@ -213,6 +213,7 @@ public:
 
     const MeshRaycaster* raycaster() const { assert(m_raycasters.size() == 1); return m_raycasters.front().get(); }
     std::vector<const MeshRaycaster*> raycasters() const;
+    const std::vector<std::shared_ptr<const MeshRaycaster>> &shared_raycasters() const { return m_raycasters; }
     void  set_only_support_model_part_flag(bool);
 
 protected:
@@ -220,8 +221,8 @@ protected:
     void on_release() override;
 
 private:
-    std::vector<std::unique_ptr<MeshRaycaster>> m_raycasters;
-    std::vector<const TriangleMesh*> m_old_meshes;
+    std::vector<std::shared_ptr<const MeshRaycaster>> m_raycasters;
+    std::vector<std::shared_ptr<const TriangleMesh>> m_old_meshes;
     bool  m_only_support_model_part{true};
 };
 

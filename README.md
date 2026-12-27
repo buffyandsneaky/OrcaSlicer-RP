@@ -1,4 +1,4 @@
-# OrcaSlicer RP · Regional Painting
+# OrcaSlicer RP · Regional Painting and Support Engineering
 
 **Paint the detail you zoomed in on. Keep the full model intact.**
 
@@ -31,13 +31,22 @@ Some of those steps ran in sequence on the same thread that handles the mouse an
 
 The region controls **where you can paint**. It doesn’t cut away geometry, lower the model’s resolution or remove hidden parts from the slice. Your brush still determines the shape of the mark.
 
-## Project status
+## What’s in this combined preview
 
-RP v0.7.5 is an experimental preview. Regional Painting starts off. In an RP build, open **Color Painting → Regional painting**, then choose **Automatic** or **Manual selection**. Use a copy of your project and inspect the sliced preview.
+**RP v0.8.0-rc.2** brings Regional Painting and Support Engineering into one application. The tools appear at different points in the workflow. Try them on a copy of an editable filament project.
 
-Testing has covered Windows x64 and Linux x86-64 under Ubuntu 24.04 on WSL2. Refreshing visibility after camera movement can still take time, and some WSL2 strokes and rotations still lag. Native Linux hardware and macOS remain unverified. The developer materials cover macOS build preparation.
+1. In **Prepare**, select an object and open **Color Painting**. Enable **Regional painting**. Automatic uses the visible surface inside the 3D viewport, including the edges, and follows camera and window changes. Manual keeps your selection as you turn the model.
+2. Finish painting and **slice the plate**. Open **Support Engineering** in **Preview** to inspect support paths and review where removal may be difficult.
+3. To try a local soluble fill, configure a compatible soluble filament, choose **Add PVA / Soluble Fill**, select a cavity and choose **Keep fill**. Choose **Build fills and reslice**. Review any proposed prime tower move before accepting it.
+4. Inspect **Preview → Filament** layer by layer. The removable fill uses its own walls and infill. Conventional supports and the support interface retain their own settings. Check tool assignments, material compatibility, clearance, access for water and drainage before printing.
 
-This fork is independent of the official project. The upstream links and downloads below belong to OrcaSlicer. RP preview packages will be listed separately under [this fork’s Releases](https://github.com/buffyandsneaky/OrcaSlicer-RP/releases) when available.
+## Build and verification
+
+This is an experimental source branch of my independent fork. Follow the repository’s [build instructions](https://www.orcaslicer.com/wiki/how_to_build) and use a separate test profile. To reproduce the offline Windows setup, set `ORCA_VIRTUAL_H2C=1` for the child process and launch the built application with `--no-single-instance --datadir` followed by a new, writable profile directory. Printer communication is disabled in this setup.
+
+The Windows x64 Release build from local revision `92434517` passed 167 targeted native test cases. Private desktop tests exercised painting and navigation on a 3,214,162-triangle model, viewport resizing, undo and redo, project round trips, slicing and a soluble-fill export covering 63 layers. The public snapshot retains the same application source, resources and tests. Its Git identifier differs because the fork keeps its own documentation and release automation.
+
+Fresh visibility calculations can still delay the first stroke after a view change. Physical printing, dissolution, Linux and macOS qualification of this combined candidate remain open. The [v0.7.5 preview](https://github.com/buffyandsneaky/OrcaSlicer-RP/releases/tag/rp-v0.7.5-preview) is an earlier release. The original project links below point to upstream OrcaSlicer.
 
 Development, testing and documentation were AI-assisted. OrcaSlicer’s AGPL-3.0 license, copyright notices and third-party acknowledgments are preserved.
 

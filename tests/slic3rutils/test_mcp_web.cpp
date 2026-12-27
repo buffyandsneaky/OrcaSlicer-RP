@@ -296,6 +296,9 @@ TEST_CASE("an auto-answer rule finds a dialog's own text however its controls re
     // A dialog whose only content is a field still matches by its lone title: it has no text.
     CHECK(rule_matches(make_rule("^Rename$", "ok"), "Rename", "[Cube]", ""));
     CHECK_FALSE(rule_matches(make_rule("^Rename$", "ok"), "Rename", "New name\n[Cube]", "New name"));
+    CHECK_FALSE(rule_matches(make_rule("^Open|^Delete", "ok"), "Warning", "Confirm\nDelete", "Confirm\nDelete"));
+    CHECK_FALSE(rule_matches(make_rule("^Warning.*Delete", "ok"), "Warning", "Delete", "Delete"));
+    CHECK(rule_matches(make_rule("^Warning\\nCost \\$5$", "ok"), "Warning", "Cost $5", "Cost $5"));
     // What the message adds can be matched too.
     CHECK(rule_matches(make_rule("\\[x\\] Remember", "ok"), "Unsaved changes", "[x] Remember my choice.", "Remember my choice."));
 }

@@ -448,7 +448,8 @@ void GLModel::init_from(const indexed_triangle_set& its)
                                         wxGetApp().app_config->get_bool(SETTING_OPENGL_PHONG_SMOOTH_NORMALS);
 
     if (smooth_normals_enabled) {
-        const std::vector<Vec3f> corner_normals = its_smooth_corner_normals(its, 5.0);
+        // Mesh files often keep three decimals.
+        const std::vector<Vec3f> corner_normals = its_smooth_corner_normals(its, 5.0, 0.001);
 
         unsigned int vertices_counter = 0;
         for (uint32_t i = 0; i < its.indices.size(); ++i) {
@@ -805,10 +806,17 @@ bool GLModel::send_to_gpu()
     }
 #endif // !SLIC3R_OPENGL_ES
 
+    // GLTexture creates a fresh quad per icon. Static allocations for these
+    // one-draw buffers can stall the first toolbar draw after an idle period.
+    const bool small_d3d12 = vertices_count() <= 256 &&
+        OpenGLManager::get_gl_info().get_renderer().find("D3D12") != std::string::npos;
+    const GLenum usage = small_d3d12 && data.format.vertex_layout == Geometry::EVertexLayout::P2T2 &&
+                         vertices_count() == 4 ? GL_STREAM_DRAW : GL_STATIC_DRAW;
+
     // vertices
     glsafe(::glGenBuffers(1, &m_render_data.vbo_id));
     glsafe(::glBindBuffer(GL_ARRAY_BUFFER, m_render_data.vbo_id));
-    glsafe(::glBufferData(GL_ARRAY_BUFFER, data.vertices_size_bytes(), data.vertices.data(), GL_STATIC_DRAW));
+    glsafe(::glBufferData(GL_ARRAY_BUFFER, data.vertices_size_bytes(), data.vertices.data(), usage));
     glsafe(::glBindBuffer(GL_ARRAY_BUFFER, 0));
     m_render_data.vertices_count = vertices_count();
     data.vertices = std::vector<float>();
@@ -817,7 +825,9 @@ bool GLModel::send_to_gpu()
     glsafe(::glGenBuffers(1, &m_render_data.ibo_id));
     glsafe(::glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_render_data.ibo_id));
     const size_t indices_count = data.indices.size();
-    if (m_render_data.vertices_count <= 256) {
+    // Mesa's D3D12 backend has to translate 8-bit element buffers on draw.
+    // Even the small, transient toolbar quads can then stall every frame.
+    if (m_render_data.vertices_count <= 256 && !small_d3d12) {
         // convert indices to unsigned char to save gpu memory
         std::vector<unsigned char> reduced_indices(indices_count);
         for (size_t i = 0; i < indices_count; ++i) {
@@ -834,7 +844,7 @@ bool GLModel::send_to_gpu()
             reduced_indices[i] = (unsigned short)data.indices[i];
         }
         data.index_type = Geometry::EIndexType::USHORT;
-        glsafe(::glBufferData(GL_ELEMENT_ARRAY_BUFFER, indices_count * sizeof(unsigned short), reduced_indices.data(), GL_STATIC_DRAW));
+        glsafe(::glBufferData(GL_ELEMENT_ARRAY_BUFFER, indices_count * sizeof(unsigned short), reduced_indices.data(), usage));
         glsafe(::glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0));
     }
     else {

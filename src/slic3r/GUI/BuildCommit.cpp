@@ -3,6 +3,7 @@
 
 namespace Slic3r { namespace GUI {
 
+const char *const build_commit_full = GIT_COMMIT_FULL;
 const char *const build_commit_hash  = GIT_COMMIT_HASH;
 const char *const build_commit_label = GIT_COMMIT_HASH GIT_COMMIT_SUFFIX;
 

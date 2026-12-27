@@ -1,9 +1,12 @@
 #include "GLGizmoPainterBase.hpp"
+#include "slic3r/GUI/PaintTrace.hpp"
+#include <numeric>
 #include "slic3r/GUI/GLCanvas3D.hpp"
 #include "slic3r/GUI/GUI_Colors.hpp"
 #include "slic3r/GUI/Gizmos/GLGizmosCommon.hpp"
 
 #include <cfloat>
+#include <chrono>
 #include <cstddef>
 #include <array>
 #include <cmath>
@@ -54,6 +57,7 @@
 #include "slic3r/GUI/ImGuiWrapper.hpp"
 
 #include <imgui.h>
+#include <wx/busyinfo.h>
 
 namespace cereal { class BinaryInputArchive; }
 
@@ -221,6 +225,30 @@ std::vector<Transform3d> GLGizmoPainterBase::mesh_trafo_matrices() const
     return trafo_matrices;
 }
 
+const Camera &GLGizmoPainterBase::paint_camera() const
+{
+    return m_replay_camera ? *m_replay_camera : wxGetApp().plater()->get_camera();
+}
+
+bool GLGizmoPainterBase::press_hits_visible_surface(const Vec2d &mouse)
+{
+    if (m_triangle_selectors.empty())
+        return false;
+    // A button press can arrive without a hover after the camera has moved.
+    invalidate_paint_hit();
+    update_raycast_cache(mouse, paint_camera(), mesh_trafo_matrices());
+    return m_rr.hit_surface;
+}
+
+bool GLGizmoPainterBase::pick_original(const Vec2d &mouse, int &volume, int &face, Vec3f &hit) const
+{
+    const auto pick = cast_paint_ray(mouse, paint_camera(), mesh_trafo_matrices(), false);
+    volume = pick.mesh_id;
+    face = int(pick.facet);
+    hit = pick.hit;
+    return volume >= 0;
+}
+
 bool GLGizmoPainterBase::render_follows_cursor() const
 {
     // The brush is drawn only where the cursor meets the model. update_raycast_cache() keeps the
@@ -249,12 +277,7 @@ void GLGizmoPainterBase::render_ortho_switch(float scale, bool show_vertical, bo
     const int vertical_idx   = show_vertical ? 1 : -1;
     const int horizontal_idx = show_horizontal ? int(labels.size()) - 1 : -1;
 
-    ImGui::PushStyleColor(ImGuiCol_FrameBg        , m_is_dark_mode ? ImVec4(.153f, .153f, .165f, 1.f)  : ImVec4(.851f, .851f, .851f, 1.f)); // #27272A : #D9D9D9
-    ImGui::PushStyleColor(ImGuiCol_Button         , m_is_dark_mode ? ImGuiWrapper::COL_ORCA_DARK       : ImGuiWrapper::COL_ORCA);
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered  , m_is_dark_mode ? ImGuiWrapper::COL_ORCA_HOVER_DARK : ImGuiWrapper::COL_ORCA_HOVER);
-    ImGui::PushStyleColor(ImGuiCol_Text           , m_is_dark_mode ? ImVec4(1.f, 1.f, 1.f, .55f) : ImVec4(0.f, 0.f, 0.f, .55f));
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.f * scale, 5.f * scale));
-
+    m_imgui->push_multi_switch_style(scale);
     int ortho_mode = m_vertical_only ? vertical_idx : m_horizontal_only ? horizontal_idx : 0;
     if (m_imgui->multi_switch("##ortho", labels, ortho_mode)) {
         m_vertical_only   = ortho_mode == vertical_idx;
@@ -266,8 +289,7 @@ void GLGizmoPainterBase::render_ortho_switch(float scale, bool show_vertical, bo
         if (show_horizontal) tip += "\n" + _u8L("Horizontal: keep the stroke on a horizontal line.");
         m_imgui->tooltip(tip, ImGui::GetFontSize() * 20.0f);
     }
-    ImGui::PopStyleColor(4);
-    ImGui::PopStyleVar(1);
+    m_imgui->pop_multi_switch_style();
 }
 
 // ORCA: Connected / Smart / Planar switch of the fill tools. Connected needs bucket fill, so only its gizmo shows it.
@@ -280,12 +302,7 @@ void GLGizmoPainterBase::render_fill_mode_switch(float scale, bool show_connecte
     labels.emplace_back(_u8L_CONTEXT("Planar", "Fill mode"));
     const int first_mode = show_connected ? 0 : 1;
 
-    ImGui::PushStyleColor(ImGuiCol_FrameBg        , m_is_dark_mode ? ImVec4(.153f, .153f, .165f, 1.f)  : ImVec4(.851f, .851f, .851f, 1.f)); // #27272A : #D9D9D9
-    ImGui::PushStyleColor(ImGuiCol_Button         , m_is_dark_mode ? ImGuiWrapper::COL_ORCA_DARK       : ImGuiWrapper::COL_ORCA);
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered  , m_is_dark_mode ? ImGuiWrapper::COL_ORCA_HOVER_DARK : ImGuiWrapper::COL_ORCA_HOVER);
-    ImGui::PushStyleColor(ImGuiCol_Text           , m_is_dark_mode ? ImVec4(1.f, 1.f, 1.f, .55f) : ImVec4(0.f, 0.f, 0.f, .55f));
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.f * scale, 5.f * scale));
-
+    m_imgui->push_multi_switch_style(scale);
     int fill_mode = int(m_fill_mode) - first_mode;
     if (m_imgui->multi_switch("##fill_mode", labels, fill_mode)) {
         m_fill_mode = FillMode(fill_mode + first_mode);
@@ -302,8 +319,7 @@ void GLGizmoPainterBase::render_fill_mode_switch(float scale, bool show_connecte
         tip +=                     _u8L("Planar: fill faces on the plane of the clicked face, or up to the plane offset away from it.");
         m_imgui->tooltip(tip, ImGui::GetFontSize() * 20.0f);
     }
-    ImGui::PopStyleColor(4);
-    ImGui::PopStyleVar(1);
+    m_imgui->pop_multi_switch_style();
 }
 
 // ORCA: Planar mode settings: plane offset row and connected faces checkbox
@@ -379,7 +395,15 @@ void GLGizmoPainterBase::render_cursor_circle()
     }
 #endif // !SLIC3R_OPENGL_ES
 
-    if (!m_circle.is_initialized() || !m_old_center.isApprox(center) || std::abs(m_old_cursor_radius - radius) > EPSILON) {
+    // Core/ES positions the unit circle with a uniform. Its buffer changes only
+    // when zoom alters the tessellation. The compatibility path stores screen coordinates.
+    bool rebuild_circle = !m_circle.is_initialized() || m_circle_zoom != zoom;
+#if !SLIC3R_OPENGL_ES
+    if (!OpenGLManager::get_gl_info().is_core_profile())
+        rebuild_circle |= !m_old_center.isApprox(center) || std::abs(m_old_cursor_radius - radius) > EPSILON;
+#endif
+    if (rebuild_circle) {
+        m_circle_zoom = zoom;
         m_old_cursor_radius = radius;
         m_old_center = center;
         m_circle.reset();
@@ -669,7 +693,7 @@ std::vector<std::vector<GLGizmoPainterBase::ProjectedMousePosition>> GLGizmoPain
         }
     }
 
-    const Camera                       &camera = wxGetApp().plater()->get_camera();
+    const Camera                       &camera = paint_camera();
     std::vector<ProjectedMousePosition> mesh_hit_points;
     mesh_hit_points.reserve(mouse_positions.size());
 
@@ -732,7 +756,8 @@ std::vector<std::vector<GLGizmoPainterBase::ProjectedMousePosition>> GLGizmoPain
         if (hit_points.back().mesh_idx == -1)
             break;
 
-        if (hit_points.size() <= 2)
+        // Keep the raycast's original face IDs on overlapping regional surfaces.
+        if (hit_points.size() <= 2 || m_triangle_selectors[hit_points.front().mesh_idx]->paint_region())
             continue;
 
         if (on_same_facet(hit_points)) {
@@ -780,7 +805,7 @@ std::vector<GLGizmoPainterBase::ProjectedHeightRange> GLGizmoPainterBase::get_pr
 {
     std::vector<GLGizmoPainterBase::ProjectedHeightRange> hit_triangles_by_mesh;
 
-    const Camera& camera = wxGetApp().plater()->get_camera();
+    const Camera& camera = paint_camera();
 
     // In mesh_hit_points only the last item could have mesh_id == -1, any other items mustn't.
     update_raycast_cache(mouse_position, camera, trafo_matrices);
@@ -840,6 +865,8 @@ std::vector<GLGizmoPainterBase::ProjectedHeightRange> GLGizmoPainterBase::get_pr
 // concludes that the event was not intended for it, it should return false.
 bool GLGizmoPainterBase::gizmo_event(SLAGizmoEventType action, const Vec2d& mouse_position, bool shift_down, bool alt_down, bool control_down)
 {
+    if (action != SLAGizmoEventType::Dragging)
+        m_smart_fill_stroke.reset();
     Vec2d _mouse_position = mouse_position;
     if (action == SLAGizmoEventType::MouseWheelUp
      || action == SLAGizmoEventType::MouseWheelDown) {
@@ -927,7 +954,7 @@ bool GLGizmoPainterBase::gizmo_event(SLAGizmoEventType action, const Vec2d& mous
                 new_state = action == SLAGizmoEventType::LeftDown ? this->get_left_button_state_type() : this->get_right_button_state_type();
         }
 
-        const Camera        &camera                      = wxGetApp().plater()->get_camera();
+        const Camera        &camera                      = paint_camera();
         const Selection     &selection                   = m_parent.get_selection();
         const ModelObject   *mo                          = m_c->selection_info()->model_object();
         const ModelInstance *mi                          = mo->instances[selection.get_instance_idx()];
@@ -1039,7 +1066,31 @@ bool GLGizmoPainterBase::gizmo_event(SLAGizmoEventType action, const Vec2d& mous
                         m_seed_fill_last_mesh_id = -1;
                         continue;
                     }
-                    m_triangle_selectors[mesh_idx]->seed_fill_apply_on_triangles(new_state);
+                    // Regional selection can have changed since the last hover.
+                    // Recompute its seed from this hit before applying the fill.
+                    const bool regional = m_triangle_selectors[mesh_idx]->paint_region() != nullptr;
+                    // Smart fill uses only the immutable original normals and region.
+                    // During one drag, applying the same color twice to a component
+                    // would repeat its flood, collapse pass, contour and GPU uploads.
+                    auto &selector = *m_triangle_selectors[mesh_idx];
+                    const bool reuse_component = regional && m_tool_type == ToolType::SMART_FILL &&
+                                                 !clp.is_active() && !m_paint_on_overhangs_only;
+                    if (reuse_component) {
+                        const auto &region = selector.shared_paint_region();
+                        if (!m_smart_fill_stroke || m_smart_fill_stroke->region != region ||
+                            m_smart_fill_stroke->state != new_state || m_smart_fill_stroke->angle != m_smart_fill_angle)
+                            m_smart_fill_stroke.emplace(SmartFillStroke{region, new_state, m_smart_fill_angle,
+                                                                        TriangleSelector::FacetMask(region->size())});
+                        if (m_smart_fill_stroke->completed.test(facet_idx))
+                            continue;
+                    } else {
+                        m_smart_fill_stroke.reset();
+                        if (regional && dragging_while_painting && m_tool_type == ToolType::BUCKET_FILL &&
+                            selector.filament_at(facet_idx, mesh_hit) == new_state)
+                            continue;
+                    }
+                    if (!regional)
+                        selector.seed_fill_apply_on_triangles(new_state);
                     if (m_tool_type == ToolType::SMART_FILL)
                         m_triangle_selectors[mesh_idx]->seed_fill_select_triangles(mesh_hit, facet_idx, trafo_matrix_not_translate, clp, m_smart_fill_angle,
                                                                                        m_paint_on_overhangs_only ? get_highlight_angle_limit_deg() : 0.f, get_tilt_up_direction(), true);
@@ -1049,6 +1100,14 @@ bool GLGizmoPainterBase::gizmo_event(SLAGizmoEventType action, const Vec2d& mous
                     else if (m_tool_type == ToolType::BUCKET_FILL)
                         // BBS: add infill_angle parameter
                         m_triangle_selectors[mesh_idx]->bucket_fill_select_triangles(mesh_hit, facet_idx, clp, m_fill_mode == FillMode::Connected ? -1.f : m_smart_fill_angle, true, true);
+                    if (regional) {
+                        selector.seed_fill_apply_on_triangles(new_state);
+                        if (reuse_component) {
+                            m_smart_fill_stroke->completed |= selector.seed_fill_originals();
+                            // Restore the normal fill preview on the next hover.
+                            selector.seed_fill_unselect_all_triangles();
+                        }
+                    }
 
                     m_seed_fill_last_mesh_id = -1;
                 }
@@ -1083,7 +1142,7 @@ bool GLGizmoPainterBase::gizmo_event(SLAGizmoEventType action, const Vec2d& mous
         if (m_triangle_selectors.empty())
             return false;
 
-        const Camera        &camera                       = wxGetApp().plater()->get_camera();
+        const Camera        &camera                       = paint_camera();
         const Selection     &selection                    = m_parent.get_selection();
         const ModelObject   *mo                           = m_c->selection_info()->model_object();
         const ModelInstance *mi                           = mo->instances[selection.get_instance_idx()];
@@ -1246,12 +1305,25 @@ void GLGizmoPainterBase::update_raycast_cache(const Vec2d& mouse_position,
                                               const Camera& camera,
                                               const std::vector<Transform3d>& trafo_matrices) const
 {
-    if (m_rr.mouse_position == mouse_position) {
+    bool same_view = true;
+    if (!m_triangle_selectors.empty() && m_triangle_selectors.front()->paint_region()) {
+        const Matrix4d camera_matrix = camera.get_projection_matrix().matrix() * camera.get_view_matrix().matrix();
+        same_view = camera_matrix == m_region_camera && camera.get_viewport() == m_region_viewport;
+        m_region_camera = camera_matrix;
+        m_region_viewport = camera.get_viewport();
+    }
+    if (same_view && m_rr.mouse_position == mouse_position) {
         // Same query as last time - the answer is already in the cache.
         return;
     }
 
-    Vec3f normal =  Vec3f::Zero();
+    m_rr = cast_paint_ray(mouse_position, camera, trafo_matrices, true);
+}
+
+GLGizmoPainterBase::RaycastResult GLGizmoPainterBase::cast_paint_ray(const Vec2d &mouse_position, const Camera &camera,
+    const std::vector<Transform3d> &trafo_matrices, bool restrict_to_region) const
+{
+    Vec3f normal = Vec3f::Zero();
     Vec3f hit = Vec3f::Zero();
     size_t facet = 0;
     Vec3f closest_hit = Vec3f::Zero();
@@ -1262,6 +1334,8 @@ void GLGizmoPainterBase::update_raycast_cache(const Vec2d& mouse_position,
     // Cast a ray on all meshes, pick the closest hit and save it for the respective mesh
     for (int mesh_id = 0; mesh_id < int(trafo_matrices.size()); ++mesh_id) {
 
+        const auto *selector = size_t(mesh_id) < m_triangle_selectors.size() ? m_triangle_selectors[mesh_id].get() : nullptr;
+        const bool hide_outside = restrict_to_region && selector && selector->outside_region == TriangleSelectorGUI::OutsideRegion::Hide;
         if (m_c->raycaster()->raycasters()[mesh_id]->unproject_on_mesh(
                    mouse_position,
                    trafo_matrices[mesh_id],
@@ -1270,7 +1344,8 @@ void GLGizmoPainterBase::update_raycast_cache(const Vec2d& mouse_position,
                    normal,
                    m_c->object_clipper()->get_clipping_plane(),
                    &facet,
-                   m_parent.get_canvas_type() != GLCanvas3D::CanvasAssembleView))
+                   m_parent.get_canvas_type() != GLCanvas3D::CanvasAssembleView,
+                   selector ? selector->paint_region() : nullptr, hide_outside))
         {
             // In case this hit is clipped, skip it.
             if (is_mesh_point_clipped(hit.cast<double>(), trafo_matrices[mesh_id]))
@@ -1286,10 +1361,12 @@ void GLGizmoPainterBase::update_raycast_cache(const Vec2d& mouse_position,
             }
         }
     }
-    if (closest_hit_mesh_id != -1 && ! is_mesh_paintable(closest_hit_mesh_id))
+    const bool hit_surface = closest_hit_mesh_id != -1;
+    if (hit_surface && (!is_mesh_paintable(closest_hit_mesh_id) ||
+        (restrict_to_region && size_t(closest_hit_mesh_id) < m_triangle_selectors.size() && !m_triangle_selectors[closest_hit_mesh_id]->editable_original(closest_facet))))
         closest_hit_mesh_id = -1;
 
-    m_rr = {mouse_position, closest_hit_mesh_id, closest_hit, closest_facet};
+    return {mouse_position, closest_hit_mesh_id, closest_hit, closest_facet, hit_surface};
 }
 
 bool GLGizmoPainterBase::on_is_activable() const
@@ -1551,14 +1628,20 @@ bool TrianglePatch::is_fragment() const
 
 float TriangleSelectorPatch::gap_area = TriangleSelectorPatch::GapAreaMin;
 
+void TriangleSelectorPatch::set_draw_view(FacetMask blocks, const Matrix4d &projection, const std::shared_ptr<const FacetMask> &region)
+{
+    m_draw_blocks = std::move(blocks);
+    m_draw_projection = projection;
+    m_draw_region = region;
+    for (auto &patch : m_triangle_patches)
+        patch.ranges_dirty = true;
+}
+
 void TriangleSelectorPatch::render(ImGuiWrapper* imgui, const Transform3d& matrix)
 {
-    static bool last_show_wireframe = false;
-    if (last_show_wireframe != wxGetApp().plater()->is_show_wireframe()) {
-        last_show_wireframe  = wxGetApp().plater()->is_show_wireframe();
-        m_update_render_data = true;
-        m_paint_changed      = true;
-    }
+    const bool wireframe = m_need_wireframe && wxGetApp().plater()->is_wireframe_enabled() && wxGetApp().plater()->is_show_wireframe();
+    if (m_render_wireframe != wireframe)
+        request_update_render_data(true);
     if (m_update_render_data) {
         update_render_data();
         m_update_render_data = false;
@@ -1568,24 +1651,72 @@ void TriangleSelectorPatch::render(ImGuiWrapper* imgui, const Transform3d& matri
     if (!shader)
         return;
     assert(shader->get_name() == "gouraud" || shader->get_name() == "mm_gouraud");
-    bool  show_wireframe = false;
-    if (wxGetApp().plater()->is_wireframe_enabled()) {
-        if (m_need_wireframe && wxGetApp().plater()->is_show_wireframe()) {
-            //BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", show_wireframe on");
-            shader->set_uniform("show_wireframe", true);
-            show_wireframe = true;
-        }
-        else {
-            //BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", show_wireframe off");
-            shader->set_uniform("show_wireframe", false);
-        }
-    }
+    const bool show_wireframe = m_render_wireframe;
+    shader->set_uniform("show_wireframe", show_wireframe);
 
-    for (size_t buffer_idx = 0; buffer_idx < m_triangle_patches.size(); ++buffer_idx) {
-        if (this->has_VBOs(buffer_idx)) {
-            const TrianglePatch& patch = m_triangle_patches[buffer_idx];
+    const auto &camera = wxGetApp().plater()->get_camera();
+    const bool ranged = !m_filter_state && m_paint_region && m_draw_region.lock() == m_paint_region &&
+        m_draw_projection == camera.get_projection_matrix().matrix() * camera.get_view_matrix().matrix() * matrix.matrix();
+    const GLint position_id = shader->get_attrib_location("v_position");
+    const GLint barycentric_id = shader->get_attrib_location("v_barycentric");
+#if SLIC3R_OPENGL_ES
+    const bool bind_vao = true;
+#else
+    const bool bind_vao = OpenGLManager::get_gl_info().is_core_profile();
+#endif
+    std::optional<ColorRGBA> last_color;
+    size_t drawn = 0, calls = 0;
+    auto draw_patch = [&](size_t buffer_idx, size_t first_block = 0, size_t end_block = FacetMask::npos) {
+        if (this->has_VBOs(buffer_idx) && m_triangle_indices_sizes[buffer_idx] > 0) {
+            TrianglePatch& patch = m_triangle_patches[buffer_idx];
+            const bool slice = end_block != FacetMask::npos;
+            const bool use_ranges = (ranged || slice) && patch.surface == TrianglePatch::Surface::All;
+            const TrianglePatch::DrawRanges *ranges = nullptr;
+            if (use_ranges) {
+                if (patch.ranges_dirty) {
+                    patch.draw_ranges.clear();
+                    patch.ranges_dirty = false;
+                }
+                auto cached = std::find_if(patch.draw_ranges.begin(), patch.draw_ranges.end(), [&](const auto &run) {
+                    return run.first_block == first_block && run.end_block == end_block && run.viewport == ranged;
+                });
+                if (cached == patch.draw_ranges.end()) {
+                    auto &run = patch.draw_ranges.emplace_back(TrianglePatch::DrawRanges{first_block, end_block, ranged, {}, {}});
+                    auto it = std::lower_bound(patch.spans.begin(), patch.spans.end(), first_block,
+                        [](const TrianglePatch::DrawSpan &span, size_t block) { return span.block < block; });
+                    for (; it != patch.spans.end() && it->block < end_block; ++it) {
+                        const auto &span = *it;
+                        if (ranged && !m_draw_blocks.test(span.block)) continue;
+                        if (!run.first.empty() && run.first.back() + run.count.back() == span.first)
+                            run.count.back() += span.count;
+                        else {
+                            run.first.push_back(span.first);
+                            run.count.push_back(span.count);
+                        }
+                    }
+                    ranges = &run;
+                } else
+                    ranges = &*cached;
+                if (ranges->count.empty()) return;
+            }
+            bool dim = patch.locked;
+            if (!m_filter_state) {
+                using Surface = TrianglePatch::Surface;
+                const auto coverage = m_page_buffers[patch.page].coverage;
+                const bool region_view = paint_region() && outside_region != OutsideRegion::Lock;
+                if (!region_view && patch.surface != Surface::All)
+                    return;
+                if (region_view) {
+                    if (coverage == PageBuffers::Partial) {
+                        if (patch.surface == Surface::All || (patch.surface == Surface::Outside && outside_region == OutsideRegion::Hide))
+                            return;
+                    } else if (patch.surface != Surface::All || (coverage == PageBuffers::Empty && outside_region == OutsideRegion::Hide))
+                        return;
+                    dim = coverage == PageBuffers::Empty || patch.surface == Surface::Outside;
+                }
+            }
             ColorRGBA color;
-            if (patch.is_fragment() && !patch.neighbor_types.empty()) {
+            if (m_filter_state && !patch.locked && patch.is_fragment() && !patch.neighbor_types.empty()) {
                 size_t color_idx = (size_t)*patch.neighbor_types.begin();
                 color = state_color(color_idx);
                 color.a(0.85);
@@ -1596,73 +1727,212 @@ void TriangleSelectorPatch::render(ImGuiWrapper* imgui, const Transform3d& matri
             }
             //to make black not too hard too see
             ColorRGBA new_color = adjust_color_for_rendering(color);
-            shader->set_uniform("uniform_color", new_color);
-            this->render(buffer_idx, show_wireframe);
+            if (dim && outside_region == OutsideRegion::Dim)
+                new_color = ColorRGBA(0.20f + 0.20f * new_color.r(), 0.20f + 0.20f * new_color.g(), 0.20f + 0.20f * new_color.b(), 1.f);
+            if (!last_color) {
+                if (bind_vao) glsafe(::glBindVertexArray(m_vertices_VAO_id));
+                if (position_id >= 0) glsafe(::glEnableVertexAttribArray(position_id));
+                if (barycentric_id >= 0) glsafe(::glEnableVertexAttribArray(barycentric_id));
+            }
+            if (!last_color || *last_color != new_color) {
+                shader->set_uniform("uniform_color", new_color);
+                last_color = new_color;
+            }
+            this->render(int(buffer_idx), show_wireframe, ranges, position_id, barycentric_id);
+            if (PaintTrace::enabled()) {
+                ++calls;
+                drawn += use_ranges ? std::accumulate(ranges->count.begin(), ranges->count.end(), size_t(0)) : m_triangle_indices_sizes[buffer_idx];
+            }
         }
+    };
+    for (size_t idx = 0; idx < m_triangle_patches.size(); ++idx) {
+        const TrianglePatch &patch = m_triangle_patches[idx];
+        if (!m_filter_state && patch.surface == TrianglePatch::Surface::All) {
+            const auto &buffers = m_page_buffers[patch.page];
+            if (!buffers.tiles.empty()) {
+                const size_t state = size_t(patch.type);
+                // Submit tiles at the original page/material position. Changing
+                // the order changes depth ties at overlapping or coplanar faces.
+                if (buffers.by_surface[size_t(patch.surface)][state] == int(idx)) {
+                    // Untouched runs still live in the original VBO. Interleave
+                    // them with edited tiles in the original triangle order.
+                    const size_t base = patch.page * render_page_size / draw_block_size;
+                    constexpr size_t blocks_per_tile = render_tile_size / draw_block_size;
+                    static_assert(render_tile_size % draw_block_size == 0);
+                    size_t first = 0;
+                    for (size_t i = 0; i < buffers.tiles.size(); ++i) {
+                        const auto &tile = buffers.tiles[i];
+                        if (tile.empty()) continue;
+                        if (first < i) draw_patch(idx, base + first * blocks_per_tile, base + i * blocks_per_tile);
+                        if (state < tile.size() && tile[state] >= 0) draw_patch(size_t(tile[state]));
+                        first = i + 1;
+                    }
+                    if (first < buffers.tiles.size())
+                        draw_patch(idx, base + first * blocks_per_tile, base + buffers.tiles.size() * blocks_per_tile);
+                }
+                continue;
+            }
+        }
+        draw_patch(idx);
+    }
+    if (last_color) {
+        if (position_id >= 0) glsafe(::glDisableVertexAttribArray(position_id));
+        if (barycentric_id >= 0) glsafe(::glDisableVertexAttribArray(barycentric_id));
+        glsafe(::glBindBuffer(GL_ARRAY_BUFFER, 0));
+        if (bind_vao) glsafe(::glBindVertexArray(0));
     }
 
+    if (PaintTrace::enabled())
+        BOOST_LOG_TRIVIAL(info) << "paint_draw triangles=" << drawn / 3 << " batches=" << calls << " ranged=" << ranged;
     render_paint_contour(matrix);
 }
 
-void TriangleSelectorPatch::update_triangles_per_type()
+TriangleSelectorPatch::~TriangleSelectorPatch()
 {
-    //BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", enter");
-    m_triangle_patches.resize((int)EnforcerBlockerType::ExtruderMax + 1);
-    for (int i = 0; i < m_triangle_patches.size(); i++) {
-        auto& patch = m_triangle_patches[i];
-        patch.type = (EnforcerBlockerType)i;
-        patch.triangle_indices.reserve(m_triangles.size() / 3);
-    }
+    if (!m_vertices_VBO_ids.empty() || m_vertices_VAO_id != 0)
+        release_geometry();
+}
 
-    bool using_wireframe = (m_need_wireframe && wxGetApp().plater()->is_wireframe_enabled() && wxGetApp().plater()->is_show_wireframe()) ? true : false;
-
-    for (auto& triangle : m_triangles) {
-        if (!triangle.valid() || triangle.is_split())
-            continue;
-
-        int state = (int)triangle.get_state();
-        auto& patch = m_triangle_patches[state];
-        //patch.triangle_indices.insert(patch.triangle_indices.end(), triangle.verts_idxs.begin(), triangle.verts_idxs.end());
+void TriangleSelectorPatch::update_triangles_per_type(bool full)
+{
+    const size_t pages = m_dirty_paint_pages.size();
+    using Surface = TrianglePatch::Surface;
+    m_page_buffers.resize(pages);
+    auto append = [&](const Triangle &tr, size_t page, Surface surface) {
+        auto &buffers = m_page_buffers[page];
+        const size_t state = size_t(tr.get_state());
+        auto ensure_batch = [&](std::vector<int> &by_state) {
+            if (by_state.size() <= state)
+                by_state.resize(state + 1, -1);
+            if (by_state[state] < 0) {
+                by_state[state] = int(m_triangle_patches.size());
+                auto &patch = m_triangle_patches.emplace_back();
+                patch.type = tr.get_state();
+                patch.page = page;
+                patch.surface = surface;
+            }
+            return by_state[state];
+        };
+        int batch = ensure_batch(buffers.by_surface[size_t(surface)]);
+        if (surface == Surface::All && !buffers.tiles.empty())
+            batch = ensure_batch(buffers.tiles[(tr.source_triangle % render_page_size) / render_tile_size]);
+        auto &patch = m_triangle_patches[batch];
+        patch.upload_pending = true;
+        if (surface == Surface::All) {
+            const size_t block = size_t(tr.source_triangle) / draw_block_size;
+            if (patch.spans.empty() || patch.spans.back().block != block)
+                patch.spans.push_back({block, GLint(patch.patch_vertices.size() / (m_render_wireframe ? 6 : 3)), 0});
+            patch.spans.back().count += 3;
+        }
         for (int i = 0; i < 3; ++i) {
-            int j = triangle.verts_idxs[i];
-            int index = using_wireframe?int(patch.patch_vertices.size()/6) : int(patch.patch_vertices.size()/3);
-            //BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", Line %1%: i=%2%, j=%3%, index=%4%, v[%5%,%6%,%7%]")%__LINE__%i%j%index%m_vertices[j].v(0)%m_vertices[j].v(1)%m_vertices[j].v(2);
-            patch.patch_vertices.emplace_back(m_vertices[j].v(0));
-            patch.patch_vertices.emplace_back(m_vertices[j].v(1));
-            patch.patch_vertices.emplace_back(m_vertices[j].v(2));
-            if (using_wireframe) {
-                if (i == 0) {
-                    patch.patch_vertices.emplace_back(1.0);
-                    patch.patch_vertices.emplace_back(0.0);
-                    patch.patch_vertices.emplace_back(0.0);
+            const Vec3f &v = m_vertices[tr.verts_idxs[i]].v;
+            patch.patch_vertices.insert(patch.patch_vertices.end(), v.data(), v.data() + 3);
+            if (m_render_wireframe)
+                for (int axis = 0; axis < 3; ++axis)
+                    patch.patch_vertices.push_back(i == axis ? 1.f : 0.f);
+        }
+    };
+    // Keep the original page batches for normal painting and whole-model reveal.
+    // A partially covered page alone needs extra filament batches for its subset.
+    FacetMask membership_pages(pages);
+    if (m_paint_region && outside_region != OutsideRegion::Lock) {
+        if (full || !m_render_region || m_render_outside == OutsideRegion::Lock ||
+            (outside_region == OutsideRegion::Dim && m_render_outside != OutsideRegion::Dim)) {
+            for (auto i = m_paint_region->find_first(); i != FacetMask::npos;
+                 i = m_paint_region->find_next(std::min(size_t(m_orig_size_indices), (i / render_page_size + 1) * render_page_size) - 1))
+                membership_pages.set(i / render_page_size);
+            if (!full)
+                for (size_t p = 0; p < pages; ++p)
+                    if (m_page_buffers[p].coverage != PageBuffers::Empty) membership_pages.set(p);
+        } else if (m_paint_region != m_render_region) {
+            const FacetMask changed = *m_paint_region ^ *m_render_region;
+            for (auto i = changed.find_first(); i != FacetMask::npos;
+                 i = changed.find_next(std::min(size_t(m_orig_size_indices), (i / render_page_size + 1) * render_page_size) - 1))
+                membership_pages.set(i / render_page_size);
+        }
+    }
+    FacetMask work = membership_pages | m_dirty_paint_pages;
+    if (full) work.set();
+    const bool local_edit = !full && m_paint_region && m_paint_region == m_draw_region.lock() && m_dirty_paint_pages.count() < 16;
+    for (size_t page = work.find_first(); page != FacetMask::npos; page = work.find_next(page)) {
+        const size_t begin = page * render_page_size;
+        const size_t end = std::min(begin + render_page_size, size_t(m_orig_size_indices));
+        auto &buffers = m_page_buffers[page];
+        auto clear = [&](const std::vector<int> &batches) {
+            for (int batch : batches)
+                if (batch >= 0) {
+                    auto &patch = m_triangle_patches[batch];
+                    patch.upload_pending = patch.ranges_dirty = true;
+                    patch.spans.clear();
                 }
-                else if (i == 1) {
-                    patch.patch_vertices.emplace_back(0.0);
-                    patch.patch_vertices.emplace_back(1.0);
-                    patch.patch_vertices.emplace_back(0.0);
-                }
-                else {
-                    patch.patch_vertices.emplace_back(0.0);
-                    patch.patch_vertices.emplace_back(0.0);
-                    patch.patch_vertices.emplace_back(1.0);
+        };
+        ++m_render_stats.pages;
+        if (full || m_dirty_paint_pages.test(page)) {
+            const bool promote = local_edit && buffers.tiles.empty();
+            if (promote) {
+                buffers.tiles.resize((end - begin + render_tile_size - 1) / render_tile_size);
+            }
+            auto rebuild = [&](size_t first, size_t last) {
+                m_render_stats.rebuilt_originals += last - first;
+                for (size_t root = first; root < last; ++root)
+                    visit_leaves(int(root), [&](const Triangle &tr) { append(tr, page, Surface::All); });
+            };
+            if (buffers.tiles.empty()) {
+                clear(buffers.by_surface[size_t(Surface::All)]);
+                rebuild(begin, end);
+            } else {
+                for (size_t tile = 0; tile < buffers.tiles.size(); ++tile) {
+                    const size_t first = begin + tile * render_tile_size;
+                    if (m_dirty_render_tiles.test(first / render_tile_size)) {
+                        // A first edit divides an existing run in the coarse VBO.
+                        // Subsequent edits to this tile keep those runs valid.
+                        if (buffers.tiles[tile].empty())
+                            for (int batch : buffers.by_surface[size_t(Surface::All)])
+                                if (batch >= 0) m_triangle_patches[batch].ranges_dirty = true;
+                        clear(buffers.tiles[tile]);
+                        rebuild(first, std::min(end, first + render_tile_size));
+                    }
                 }
             }
-            patch.triangle_indices.emplace_back( index);
         }
-        //BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", Line %1%: state=%2%, vertice size=%3%, triangle size %4%")%__LINE__%state%patch.patch_vertices.size()%patch.triangle_indices.size();
+        if (!m_paint_region || outside_region == OutsideRegion::Lock) continue;
+        const auto first = begin ? m_paint_region->find_next(begin - 1) : m_paint_region->find_first();
+        clear(buffers.by_surface[size_t(Surface::Selected)]);
+        clear(buffers.by_surface[size_t(Surface::Outside)]);
+        if (first >= end) {
+            buffers.coverage = PageBuffers::Empty;
+            continue;
+        }
+        size_t count = 0;
+        for (auto root = first; root < end; root = m_paint_region->find_next(root)) ++count;
+        buffers.coverage = count == end - begin ? PageBuffers::Complete : PageBuffers::Partial;
+        if (buffers.coverage != PageBuffers::Partial) continue;
+        for (auto root = first; root < end; root = m_paint_region->find_next(root))
+            visit_leaves(int(root), [&](const Triangle &tr) { append(tr, page, Surface::Selected); });
+        if (outside_region == OutsideRegion::Dim)
+            for (size_t root = begin; root < end; ++root)
+                if (!m_paint_region->test(root))
+                    visit_leaves(int(root), [&](const Triangle &tr) { append(tr, page, Surface::Outside); });
     }
-    //BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format("exit");
 }
 
 void TriangleSelectorPatch::update_selector_triangles()
 {
+    // A view change may install a new mask between the last preview and Apply.
+    if (m_filter_state && m_update_render_data) {
+        update_render_data();
+        m_update_render_data = false;
+    }
     for (TrianglePatch& patch : m_triangle_patches) {
-        if (!patch.is_fragment() || patch.neighbor_types.empty())
+        if (patch.locked || !patch.is_fragment() || patch.neighbor_types.empty())
             continue;
 
         EnforcerBlockerType type = *patch.neighbor_types.begin();
         for (int facet_idx : patch.facet_indices) {
-            m_triangles[facet_idx].set_state(type);
+            if (editable_original(m_triangles[facet_idx].source_triangle) && m_triangles[facet_idx].get_state() != type) {
+                mark_paint_changed(m_triangles[facet_idx].source_triangle);
+                m_triangles[facet_idx].set_state(type);
+            }
         }
     }
 }
@@ -1715,7 +1985,8 @@ void TriangleSelectorPatch::update_triangles_per_patch()
     int start_facet_idx = 0;
     while (1) {
         for (; start_facet_idx < visited.size(); start_facet_idx++) {
-            if (!visited[start_facet_idx] && m_triangles[start_facet_idx].valid() && !m_triangles[start_facet_idx].is_split())
+            if (!visited[start_facet_idx] && m_triangles[start_facet_idx].valid() && !m_triangles[start_facet_idx].is_split() &&
+                (outside_region != OutsideRegion::Hide || editable_original(m_triangles[start_facet_idx].source_triangle)))
                 break;
         }
 
@@ -1724,6 +1995,7 @@ void TriangleSelectorPatch::update_triangles_per_patch()
 
         EnforcerBlockerType start_facet_state = m_triangles[start_facet_idx].get_state();
         TrianglePatch patch;
+        patch.locked = !editable_original(m_triangles[start_facet_idx].source_triangle);
         std::queue<int> facet_queue;
         facet_queue.push(start_facet_idx);
         while (!facet_queue.empty()) {
@@ -1763,7 +2035,7 @@ void TriangleSelectorPatch::update_triangles_per_patch()
 
                 std::vector<int> touching_triangles = get_all_touching_triangles(current_facet, neighbors[current_facet], neighbors_propagated[current_facet]);
                 for (const int tr_idx : touching_triangles) {
-                    if (tr_idx < 0)
+                    if (tr_idx < 0 || editable_original(m_triangles[tr_idx].source_triangle) == patch.locked)
                         continue;
 
                     if (m_triangles[tr_idx].get_state() != start_facet_state) {
@@ -1791,105 +2063,103 @@ void TriangleSelectorPatch::update_triangles_per_patch()
 
 void TriangleSelectorPatch::set_filter_state(bool is_filter_state)
 {
-    if (!m_filter_state && is_filter_state) {
-        m_filter_state = is_filter_state;
-        this->release_geometry();
-        update_render_data();
-    }
-
+    if (m_filter_state == is_filter_state)
+        return;
     m_filter_state = is_filter_state;
+    request_update_render_data(true);
+    if (is_filter_state)
+        update_render_data();
 }
 
 void TriangleSelectorPatch::update_render_data()
 {
-    //BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", m_paint_changed=%1%, m_triangle_patches.size %2%")%m_paint_changed%m_triangle_patches.size();
-    if (m_paint_changed || (m_triangle_patches.size() == 0)) {
-        this->release_geometry();
-
-        /*m_patch_vertices.reserve(m_vertices.size() * 3);
-        for (const Vertex& vr : m_vertices) {
-            m_patch_vertices.emplace_back(vr.v.x());
-            m_patch_vertices.emplace_back(vr.v.y());
-            m_patch_vertices.emplace_back(vr.v.z());
+    using Clock = std::chrono::steady_clock;
+    const bool wireframe = m_need_wireframe && wxGetApp().plater()->is_wireframe_enabled() && wxGetApp().plater()->is_show_wireframe();
+    // Lock changes edit eligibility only. Preserve the same draw batches, ordering
+    // and shading as full-model painting until an exterior display effect is requested.
+    const auto display_region = (m_filter_state || outside_region != OutsideRegion::Lock) ? m_paint_region : nullptr;
+    // Revealing the model only switches the draw batches. Retain the last
+    // subset cache until a paint edit or a different mask changes its contents.
+    const bool display_changed = m_filter_state ? m_render_region != display_region || m_render_outside != outside_region :
+        display_region && (m_render_region != display_region || (outside_region == OutsideRegion::Dim && m_render_outside != OutsideRegion::Dim));
+    const bool full = m_page_buffers.empty() || m_filter_state || m_filter_state != m_render_filter ||
+                      wireframe != m_render_wireframe;
+    if ((m_paint_changed || (m_page_buffers.empty() && m_triangle_patches.empty())) && (full || display_changed || m_dirty_paint_pages.any())) {
+        const auto start = Clock::now();
+        const size_t revision = m_render_stats.revision + 1;
+        m_render_stats = {};
+        m_render_stats.revision = revision;
+        m_render_stats.stage = m_filter_state ? "Gap fill" : full ? "Full construction" : display_changed ? "Region transition" : "Paint pages";
+        if (full) {
+            release_geometry();
+            m_page_buffers.clear();
         }
-        this->finalize_vertices();*/
-
+        m_render_wireframe = wireframe;
+        m_render_filter = m_filter_state;
         if (m_filter_state)
             update_triangles_per_patch();
         else
-            update_triangles_per_type();
-        this->finalize_triangle_indices();
-
-        m_paint_changed = false;
+            update_triangles_per_type(full);
+        m_render_region = display_region;
+        m_render_outside = outside_region;
+        const auto built = Clock::now();
+        finalize_triangle_indices();
+        m_render_stats.geometry_ms = std::chrono::duration<double, std::milli>(built - start).count();
+        m_render_stats.upload_ms = std::chrono::duration<double, std::milli>(Clock::now() - built).count();
+        if (PaintTrace::enabled())
+            BOOST_LOG_TRIVIAL(info) << "paint_update full=" << full << " pages=" << m_render_stats.pages
+                << " geometry_ms=" << m_render_stats.geometry_ms << " upload_ms=" << m_render_stats.upload_ms
+                << " upload_bytes=" << m_render_stats.upload_bytes << " originals=" << m_render_stats.rebuilt_originals;
+        m_dirty_paint_pages.reset();
+        m_dirty_render_tiles.reset();
+        m_locked_geometry_changed = false;
     }
-
-    //BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", before paint_contour");
+    m_paint_changed = false;
     update_paint_contour();
-    //BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", exit");
 }
 
-void TriangleSelectorPatch::render(int triangle_indices_idx, bool show_wireframe)
+void TriangleSelectorPatch::render(int triangle_indices_idx, bool show_wireframe, const TrianglePatch::DrawRanges *ranges, GLint position_id, GLint barycentric_id)
 {
     assert(triangle_indices_idx < this->m_triangle_indices_VBO_ids.size());
     assert(this->m_triangle_patches.size() == this->m_triangle_indices_VBO_ids.size());
-#if !SLIC3R_OPENGL_ES
-    if (OpenGLManager::get_gl_info().is_core_profile()) {
-#endif // !SLIC3R_OPENGL_ES
-        assert(this->m_vertices_VAO_id != 0);
-#if !SLIC3R_OPENGL_ES
-    }
-#endif // !SLIC3R_OPENGL_ES
-    //assert(this->m_vertices_VBO_id != 0);
     assert(this->m_triangle_patches.size() == this->m_vertices_VBO_ids.size());
     assert(this->m_vertices_VBO_ids[triangle_indices_idx] != 0);
-    assert(this->m_triangle_indices_VBO_ids[triangle_indices_idx] != 0);
+    assert(!m_filter_state || this->m_triangle_indices_VBO_ids[triangle_indices_idx] != 0);
 
-    GLShaderProgram *shader = wxGetApp().get_current_shader();
-    if (shader == nullptr)
-        return;
-
-#if !SLIC3R_OPENGL_ES
-    if (OpenGLManager::get_gl_info().is_core_profile()) {
-#endif // !SLIC3R_OPENGL_ES
-        glsafe(::glBindVertexArray(this->m_vertices_VAO_id));
-#if !SLIC3R_OPENGL_ES
-    }
-#endif // !SLIC3R_OPENGL_ES
-    // the following binding is needed to set the vertex attributes
     glsafe(::glBindBuffer(GL_ARRAY_BUFFER, this->m_vertices_VBO_ids[triangle_indices_idx]));
-    const GLint position_id = shader->get_attrib_location("v_position");
     if (position_id != -1) {
         if (show_wireframe) {
             glsafe(::glVertexAttribPointer((GLint) position_id, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (const void *) 0));
         } else {
             glsafe(::glVertexAttribPointer((GLint) position_id, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), nullptr));
         }
-        glsafe(::glEnableVertexAttribArray((GLint)position_id));
     }
-    GLint barycentric_id = -1;
-    // Orca: This is required even if wireframe is not displayed, otherwise on AMD Vega GPUs the painter gizmo won't render properly
-    /*if (show_wireframe)*/ {
-        barycentric_id = shader->get_attrib_location("v_barycentric");
-        if (barycentric_id != -1) {
-            glsafe(::glVertexAttribPointer((GLint) barycentric_id, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (const void *) (3 * sizeof(float))));
-            glsafe(::glEnableVertexAttribArray((GLint) barycentric_id));
-        }
+    // Keep an enabled, in-bounds attribute on drivers which require it even
+    // when the wireframe branch is off. Plain meshes only store XYZ.
+    if (barycentric_id != -1) {
+        glsafe(::glVertexAttribPointer(barycentric_id, 3, GL_FLOAT, GL_FALSE,
+            (show_wireframe ? 6 : 3) * sizeof(float), show_wireframe ? (const void *)(3 * sizeof(float)) : nullptr));
+        glsafe(::glEnableVertexAttribArray(barycentric_id));
     }
 
     // Render using the Vertex Buffer Objects.
-    if (this->m_triangle_indices_sizes[triangle_indices_idx] > 0) {
+    if (ranges) {
+#if !SLIC3R_OPENGL_ES
+        if (ranges->count.size() > 1) {
+            glsafe(::glMultiDrawArrays(GL_TRIANGLES, ranges->first.data(), ranges->count.data(), GLsizei(ranges->count.size())));
+        } else
+#endif
+            for (size_t i = 0; i < ranges->count.size(); ++i)
+                glsafe(::glDrawArrays(GL_TRIANGLES, ranges->first[i], ranges->count[i]));
+    } else if (!m_filter_state) {
+        glsafe(::glDrawArrays(GL_TRIANGLES, 0, GLsizei(m_triangle_indices_sizes[triangle_indices_idx])));
+    } else if (this->m_triangle_indices_sizes[triangle_indices_idx] > 0) {
         glsafe(::glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, this->m_triangle_indices_VBO_ids[triangle_indices_idx]));
         glsafe(::glDrawElements(GL_TRIANGLES, GLsizei(this->m_triangle_indices_sizes[triangle_indices_idx]), GL_UNSIGNED_INT, nullptr));
         glsafe(glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0));
         //BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", Line %1%: triangle_indices_idx %2%, bind indices vbo, buffer id %3%")%__LINE__%triangle_indices_idx%this->m_triangle_indices_VBO_ids[triangle_indices_idx];
     }
 
-    if (position_id != -1)
-        glsafe(::glDisableVertexAttribArray(position_id));
-    if (barycentric_id != -1)
-        glsafe(::glDisableVertexAttribArray(barycentric_id));
-
-    glsafe(::glBindBuffer(GL_ARRAY_BUFFER, 0));
 }
 
 void TriangleSelectorPatch::release_geometry()
@@ -1937,47 +2207,55 @@ void TriangleSelectorPatch::finalize_triangle_indices()
 {
 #if !SLIC3R_OPENGL_ES
     if (OpenGLManager::get_gl_info().is_core_profile()) {
-#endif // !SLIC3R_OPENGL_ES
-        assert(this->m_vertices_VAO_id == 0);
+#endif
+        if (m_vertices_VAO_id == 0)
+            glsafe(::glGenVertexArrays(1, &m_vertices_VAO_id));
+        glsafe(::glBindVertexArray(m_vertices_VAO_id));
 #if !SLIC3R_OPENGL_ES
     }
-#endif // !SLIC3R_OPENGL_ES
+#endif
     m_vertices_VBO_ids.resize(m_triangle_patches.size());
     m_triangle_indices_VBO_ids.resize(m_triangle_patches.size());
     m_triangle_indices_sizes.resize(m_triangle_patches.size());
-    assert(std::all_of(m_triangle_indices_VBO_ids.cbegin(), m_triangle_indices_VBO_ids.cend(), [](const auto& ti_VBO_id) { return ti_VBO_id == 0; }));
-
-    for (size_t buffer_idx = 0; buffer_idx < m_triangle_patches.size(); ++buffer_idx) {
-        std::vector<float>& patch_vertices = m_triangle_patches[buffer_idx].patch_vertices;
-        if (!patch_vertices.empty()) {
-            glsafe(::glGenBuffers(1, &m_vertices_VBO_ids[buffer_idx]));
-            glsafe(::glBindBuffer(GL_ARRAY_BUFFER, m_vertices_VBO_ids[buffer_idx]));
-            glsafe(::glBufferData(GL_ARRAY_BUFFER, patch_vertices.size() * sizeof(float), patch_vertices.data(), GL_STATIC_DRAW));
-            glsafe(::glBindBuffer(GL_ARRAY_BUFFER, 0));
-            //BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", Line %1%: buffer_idx %2%, vertices size %3%, buffer id %4%")%__LINE__%buffer_idx%patch_vertices.size()%m_vertices_VBO_ids[buffer_idx];
-            patch_vertices.clear();
+    auto upload = [&](GLenum target, unsigned int &id, size_t &capacity, const auto &values) {
+        const size_t bytes = values.size() * sizeof(values.front());
+        if (!bytes) {
+            if (id) {
+                glsafe(::glDeleteBuffers(1, &id));
+                id = 0;
+                capacity = 0;
+            }
+            return;
         }
-
-        std::vector<int>& triangle_indices = m_triangle_patches[buffer_idx].triangle_indices;
-        m_triangle_indices_sizes[buffer_idx] = triangle_indices.size();
-        if (!triangle_indices.empty()) {
-            glsafe(::glGenBuffers(1, &m_triangle_indices_VBO_ids[buffer_idx]));
-            glsafe(::glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_triangle_indices_VBO_ids[buffer_idx]));
-            glsafe(::glBufferData(GL_ELEMENT_ARRAY_BUFFER, triangle_indices.size() * sizeof(int), triangle_indices.data(), GL_STATIC_DRAW));
-            glsafe(::glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0));
-            //BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", Line %1%: buffer_idx %2%, vertices size %3%, buffer id %4%")%__LINE__%buffer_idx%triangle_indices.size()%m_triangle_indices_VBO_ids[buffer_idx];
-            triangle_indices.clear();
+        if (!id)
+            glsafe(::glGenBuffers(1, &id));
+        glsafe(::glBindBuffer(target, id));
+        if (bytes > capacity) {
+            glsafe(::glBufferData(target, bytes, values.data(), GL_DYNAMIC_DRAW));
+            capacity = bytes;
+        } else {
+            glsafe(::glBufferSubData(target, 0, bytes, values.data()));
         }
+        glsafe(::glBindBuffer(target, 0));
+        m_render_stats.upload_bytes += bytes;
+    };
+    for (size_t i = 0; i < m_triangle_patches.size(); ++i) {
+        auto &patch = m_triangle_patches[i];
+        if (!patch.upload_pending)
+            continue;
+        m_triangle_indices_sizes[i] = m_filter_state ? patch.triangle_indices.size() :
+            patch.patch_vertices.size() / (m_render_wireframe ? 6 : 3);
+        upload(GL_ARRAY_BUFFER, m_vertices_VBO_ids[i], patch.vertex_capacity, patch.patch_vertices);
+        if (m_filter_state)
+            upload(GL_ELEMENT_ARRAY_BUFFER, m_triangle_indices_VBO_ids[i], patch.index_capacity, patch.triangle_indices);
+        patch.patch_vertices.clear();
+        patch.triangle_indices.clear();
+        if (patch.locked || m_triangle_indices_sizes[i] == 0) {
+            patch.patch_vertices.shrink_to_fit();
+            patch.triangle_indices.shrink_to_fit();
+        }
+        patch.upload_pending = false;
     }
-
-#if !SLIC3R_OPENGL_ES
-    if (OpenGLManager::get_gl_info().is_core_profile()) {
-#endif // !SLIC3R_OPENGL_ES
-        glsafe(::glGenVertexArrays(1, &this->m_vertices_VAO_id));
-        glsafe(::glBindVertexArray(this->m_vertices_VAO_id));
-#if !SLIC3R_OPENGL_ES
-    }
-#endif // !SLIC3R_OPENGL_ES
 }
 
 #ifdef PRUSASLICER_TRIANGLE_SELECTOR_DEBUG
@@ -2091,6 +2369,9 @@ void TriangleSelectorGUI::render_debug(ImGuiWrapper* imgui)
 
 void TriangleSelectorGUI::update_paint_contour()
 {
+    if (!m_contour_changed)
+        return;
+    m_contour_changed = false;
     m_paint_contour.reset();
 
     GLModel::Geometry init_data;

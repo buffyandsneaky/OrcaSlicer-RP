@@ -16,6 +16,7 @@
 #include "libslic3r/ExPolygon.hpp"
 #include <functional>
 #include <iterator>
+#include "libslic3r/BeltTransform.hpp"
 #include "libslic3r/BuildVolume.hpp"
 #include "libslic3r/GCode/WipeTower.hpp"
 #include "libslic3r/CustomGCode.hpp"
@@ -32,6 +33,7 @@
 #include "libslic3r/ParameterUtils.hpp"
 #include <imgui.h>
 #include "libslic3r/Format/bbs_3mf.hpp"
+#include "libslic3r/MachineTopology.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/LocalesUtils.hpp"
 #include <cstdlib>
@@ -88,6 +90,7 @@
 
 #include "I18N.hpp"
 #include "GUI_App.hpp"
+#include "FilamentMapPanel.hpp"
 #include "libslic3r/AppConfig.hpp"
 #include "libslic3r/PresetBundle.hpp"
 #include "BackgroundSlicingProcess.hpp"
@@ -95,6 +98,9 @@
 #include "2DBed.hpp"
 #include "3DBed.hpp"
 #include "PartPlate.hpp"
+#include "SupportEngineering.hpp"
+#include "NotificationManager.hpp"
+#include <wx/thread.h>
 #include "Camera.hpp"
 #include "GUI_Colors.hpp"
 #include "GUI_ObjectList.hpp"
@@ -117,6 +123,7 @@
 #include "libslic3r/SLA/Pad.hpp"
 #include "libslic3r/TriangleMesh.hpp"
 #include "slic3r/GUI/GLCanvas3D.hpp"
+#include "slic3r/GUI/GCodeViewer.hpp"
 #include "slic3r/GUI/GLModel.hpp"
 #include <nlohmann/json.hpp>
 
@@ -793,10 +800,9 @@ void PartPlate::refresh_imex_icon()
     if (!m_plater) return;
     PresetBundle* preset = wxGetApp().preset_bundle;
     if (!preset) return;
-    bool dual_bbl = preset->is_bbl_vendor() && preset->get_printer_extruder_count() == 2;
     auto* is_imex_opt = preset->printers.get_edited_preset().config.option<ConfigOptionBool>("is_imex");
     if (is_imex_opt && is_imex_opt->value) {
-        int imex_slot = dual_bbl ? 7 : 6;
+        int imex_slot = m_shows_filament_map_icon ? 7 : 6;
         calc_vertex_for_icons(imex_slot, m_imex_mode_icon);
         calc_vertex_for_imex_warn_badge(imex_slot, m_imex_warn_icon);
 
@@ -808,6 +814,38 @@ void PartPlate::refresh_imex_icon()
                                                   picking_id_component(PLATE_IMEX_MODE_ID));
             register_model_for_picking(*canvas, m_imex_mode_icon, picking_id_component(PLATE_IMEX_MODE_ID));
         }
+    }
+}
+
+// Places the filament map icon and the icons below it, which move up a slot on a printer that does not show it.
+void PartPlate::place_filament_map_icons()
+{
+    calc_vertex_for_icons(m_shows_filament_map_icon ? 5 : 6, m_plate_filament_map_icon);
+    calc_vertex_for_icons(m_shows_filament_map_icon ? 6 : 5, m_move_front_icon);
+    auto* is_imex_opt = wxGetApp().preset_bundle->printers.get_edited_preset().config.option<ConfigOptionBool>("is_imex");
+    if (is_imex_opt && is_imex_opt->value) {
+        int imex_slot = m_shows_filament_map_icon ? 7 : 6;
+        calc_vertex_for_icons(imex_slot, m_imex_mode_icon);
+        calc_vertex_for_imex_warn_badge(imex_slot, m_imex_warn_icon);
+    }
+}
+
+// Shows or hides the filament map icon when the selected printer's answer changes. The answer can depend on what the
+// printer reports, which the print has only after its apply(), so set_shape() is too early to ask: it also runs while
+// a project load has no plates to ask.
+void PartPlate::refresh_filament_map_icon()
+{
+    const bool shows = selected_printer_shows_filament_map();
+    if (shows == m_shows_filament_map_icon)
+        return;
+    m_shows_filament_map_icon = shows;
+    place_filament_map_icons();
+
+    // Placing an icon destroys the MeshRaycaster that SceneRaycaster holds by raw pointer, so register them all again.
+    if (GLCanvas3D *canvas = m_plater->get_view3D_canvas3D()) {
+        for (int idx = 0; idx < int(GRABBER_COUNT); ++idx)
+            canvas->remove_raycasters_for_picking(SceneRaycaster::EType::Bed, picking_id_component(idx));
+        register_raycasters_for_picking(*canvas);
     }
 }
 
@@ -2598,9 +2636,8 @@ void PartPlate::render_icons(bool bottom, bool only_name, int hover_id)
                     render_icon_texture(m_lock_icon.model, m_partplate_list->m_lockopen_texture);
             }
 
-            PresetBundle* preset = wxGetApp().preset_bundle;
-            bool dual_bbl = (preset->is_bbl_vendor() && preset->get_printer_extruder_count() == 2);
-            if (dual_bbl) {
+            refresh_filament_map_icon();
+            if (m_shows_filament_map_icon) {
                 if (hover_id == PLATE_FILAMENT_MAP_ID){
                     render_icon_texture(m_plate_filament_map_icon.model, m_partplate_list->m_plate_set_filament_map_hovered_texture);
                     set_hover_tooltip(_u8L("Filament grouping"));
@@ -2992,13 +3029,12 @@ void PartPlate::register_raycasters_for_picking(GLCanvas3D &canvas)
 		register_model_for_picking(canvas, m_plate_name_edit_icon, picking_id_component(6));
     register_model_for_picking(canvas, m_move_front_icon, picking_id_component(7));
 
-    // Only register filament map button for H2D (dual-extruder Bambu Lab) printers
-    PresetBundle* preset = wxGetApp().preset_bundle;
-    bool dual_bbl = (preset && preset->is_bbl_vendor() && preset->get_printer_extruder_count() == 2);
-    if (dual_bbl)
+    // Only register the filament map button for printers that show the filament map dialog.
+    if (m_shows_filament_map_icon)
         register_model_for_picking(canvas, m_plate_filament_map_icon, picking_id_component(PLATE_FILAMENT_MAP_ID));
 
     // Register IDEX/IQEX mode icon only when IDEX/IQEX is active and geometry is initialized.
+    PresetBundle* preset = wxGetApp().preset_bundle;
     if (preset) {
         auto* is_imex_opt = preset->printers.get_edited_preset().config.option<ConfigOptionBool>("is_imex");
         if (is_imex_opt && is_imex_opt->value && m_imex_mode_icon.mesh_raycaster)
@@ -3224,6 +3260,10 @@ std::vector<int> PartPlate::get_extruders(bool conside_custom_gcode, const Dynam
 		}
 	}
 
+    // Include the actual bound slots in both the plate mapping and
+    // the prime tower footprint. A headless plate has no GUI project.
+    if (m_plater && m_model && m_model->model_info && wxIsMainThread())
+        SupportEngineering::add_fill_slots(*this, plate_extruders);
 	std::sort(plate_extruders.begin(), plate_extruders.end());
 	auto it_end = std::unique(plate_extruders.begin(), plate_extruders.end());
 	plate_extruders.resize(std::distance(plate_extruders.begin(), it_end));
@@ -3542,15 +3582,17 @@ std::vector<int> PartPlate::get_effective_exclusion_filament_maps(
     if (extruder_count == 0)
         return result;
 
-    const std::vector<int> configured_map = get_real_filament_maps(g_config);
+    std::vector<int> configured_map = get_real_filament_maps(g_config);
     const FilamentMapMode map_mode = get_real_filament_map_mode(g_config);
-    PresetBundle *preset_bundle = wxGetApp().preset_bundle;
-    const bool is_bambu = preset_bundle != nullptr && preset_bundle->is_bbl_vendor();
+    const bool assigns_tools = selected_printer_assigns_tools();
     const bool automatic = is_auto_filament_map_mode(map_mode);
-    const bool automatic_map_resolved = !automatic || !get_filament_maps().empty();
+    // The printer's lanes fix the toolhead of their filaments, whatever the project's map says.
+    const PresetBundle *preset_bundle = wxGetApp().preset_bundle;
+    const bool lanes_fix_map = preset_bundle != nullptr && apply_lane_feeds(preset_bundle->printers.get_edited_preset().config, configured_map);
+    const bool automatic_map_resolved = lanes_fix_map || !automatic || !get_filament_maps().empty();
     for (size_t filament_id = 0; filament_id < filament_count; ++filament_id) {
         const int extruder_id = bed_exclusion_extruder_for_filament(
-            filament_id, configured_map, map_mode, is_bambu, automatic_map_resolved, extruder_count);
+            filament_id, configured_map, map_mode, assigns_tools, automatic_map_resolved, extruder_count);
         if (extruder_id >= 0)
             result[filament_id] = extruder_id + 1;
     }
@@ -3825,47 +3867,66 @@ bool PartPlate::check_mixture_of_pla_and_petg(const DynamicPrintConfig &config)
     return false; // non-toolchanger with both PLA and PETG → warn
 }
 
+// A toolhead is not necessarily one nozzle. H2C can use several rack
+// nozzles on the right. Compare every actual route, even across layers.
+enum class PetgPvaRoute { Absent, Pending, Shared, Separate };
+
+static PetgPvaRoute petg_pva_route(PartPlate &plate, const DynamicPrintConfig &config)
+{
+    const auto *types=config.option<ConfigOptionStrings>("filament_type");
+    if (!types) return PetgPvaRoute::Absent;
+    auto *result=plate.is_slice_result_valid()?plate.get_slice_result():nullptr;
+    const auto *routes=result?result->nozzle_group_result.get():nullptr;
+    std::vector<int> slots=plate.get_extruders(true);
+    if (routes) {
+        slots.clear();
+        for (unsigned id:routes->get_used_filaments()) slots.push_back(int(id)+1);
+    }
+    const auto *capacity=config.option<ConfigOptionIntsNullable>("extruder_max_nozzle_count");
+    const auto *diameters=config.option<ConfigOptionFloats>("nozzle_diameter");
+    const bool single=diameters && diameters->values.size()==1 &&
+        (!capacity || capacity->values.empty() || capacity->values.front()==1);
+    auto manual=plate.get_filament_nozzle_maps();
+    if (manual.empty())
+        if (const auto *mapping=config.option<ConfigOptionInts>("filament_nozzle_map"))
+            manual=mapping->values;
+    const auto mode=config.has("filament_map_mode")?plate.get_real_filament_map_mode(config):fmmDefault;
+    const auto heads=config.has("filament_map")?plate.get_real_filament_maps(config):std::vector<int>{};
+    bool petg=false, pva=false, incomplete=false;
+    std::set<int> petg_paths,pva_paths;
+    for (int slot:slots) {
+        int id=slot-1;
+        if (id<0 || size_t(id)>=types->values.size()) continue;
+        const auto &type=types->values[id];
+        if (type!="PVA" && type!="PETG") continue;
+        (type=="PVA"?pva:petg)=true;
+        auto &target=type=="PVA"?pva_paths:petg_paths;
+        if (routes) {
+            const auto nozzles=routes->get_nozzles_for_filament(id);
+            if (nozzles.empty()) incomplete=true;
+            for (const auto &nozzle:nozzles) {
+                if (nozzle.group_id<0 || !nozzle.installed) incomplete=true;
+                else target.insert(nozzle.group_id);
+            }
+        } else if (single) target.insert(0);
+        else if (mode==fmmNozzleManual && size_t(id)<manual.size() && manual[id]>=0)
+            target.insert(manual[id]);
+        else if (mode==fmmManual && size_t(id)<heads.size() && heads[id]>0 &&
+                 capacity && size_t(heads[id])<=capacity->values.size() && capacity->values[heads[id]-1]==1)
+            target.insert(heads[id]-1);
+        else incomplete=true;
+    }
+    if (!petg || !pva) return PetgPvaRoute::Absent;
+    for (int path:petg_paths)
+        if (pva_paths.count(path)) return PetgPvaRoute::Shared;
+    return incomplete?PetgPvaRoute::Pending:PetgPvaRoute::Separate;
+}
+
 bool PartPlate::check_mixture_filament_compatible(const DynamicPrintConfig &config, std::string &error_msg)
 {
-    static std::unordered_map<std::string, std::unordered_set<std::string>> incompatible_filament_pairs;
-
-    auto add_incompatibility = [&](std::string filament_type1, std::string filament_type2) {
-        incompatible_filament_pairs[filament_type1].insert(filament_type2);
-        incompatible_filament_pairs[filament_type2].insert(filament_type1);
-    };
-
-    if (incompatible_filament_pairs.empty()) { add_incompatibility("PVA", "PETG"); }
-
-    std::vector<int>         used_filaments = get_extruders(true); // 1 based idx
-    std::vector<std::string> filament_types;
-    auto                     filament_type_opt = config.option<ConfigOptionStrings>("filament_type");
-    for (auto filament : used_filaments) {
-        int filament_idx = filament - 1;
-        if (filament_idx >= filament_type_opt->values.size()) filament_idx = 0;
-        filament_types.push_back(filament_type_opt->values[filament_idx]);
-    };
-
-    {
-        std::unordered_set<std::string> seen;
-        filament_types.erase(std::remove_if(filament_types.begin(), filament_types.end(), [&](const std::string &s) { return !seen.insert(s).second; }), filament_types.end());
-    }
-
-    std::vector<std::pair<std::string, std::string>> conflicts;
-
-    for (size_t i = 0; i < filament_types.size(); i++) {
-        auto it = incompatible_filament_pairs.find(filament_types[i]);
-        if (it == incompatible_filament_pairs.end()) continue;
-        for (size_t j = i + 1; j < filament_types.size(); ++j) {
-            if (it->second.count(filament_types[j])) { conflicts.emplace_back(filament_types[i], filament_types[j]); }
-        }
-    }
-
-    if (!conflicts.empty()) {
-        // TODO: add the full text if has multi conflict
-        auto conflict = conflicts.front();
-        error_msg     = GUI::format(_L("Mixing %1% with %2% in printing is not recommended.\n"), conflict.first, conflict.second);
-    }
-    return conflicts.empty();
+    // Keep the warning text stable so the canvas can close it by text.
+    error_msg=_u8L("PETG and PVA share a nozzle. Use separate nozzles where possible and review flushing before printing.");
+    return petg_pva_route(*this,config)!=PetgPvaRoute::Shared;
 }
 
 bool PartPlate::check_compatible_of_nozzle_and_filament(const DynamicPrintConfig &config, const std::vector<std::string> &filament_presets, std::string &error_msg)
@@ -4554,7 +4615,7 @@ bool PartPlate::check_outside(int obj_id, int instance_id, BoundingBoxf3* boundi
 		return *instance_hull;
 	};
 	BoundingBoxf3 plate_box = get_plate_box();
-	this->open_belt_y(plate_box);
+	this->open_belt_edge(plate_box);
 	if (instance_box.max.z() > plate_box.min.z())
 		plate_box.min.z() += instance_box.min.z(); // not considering outsize if sinking
 
@@ -4563,7 +4624,8 @@ bool PartPlate::check_outside(int obj_id, int instance_id, BoundingBoxf3* boundi
 		// m_height mirrors the printer's printable height and is set in CLI mode too, unlike m_plater.
 		if (plate_box.intersects(instance_box)) {
 			// TODO: FIXME: this does not take exclusion area into account
-			const BuildVolume build_volume(get_shape(), m_height, m_extruder_areas, m_extruder_heights);
+			BuildVolume build_volume(get_shape(), m_height, m_extruder_areas, m_extruder_heights);
+			build_volume.set_open_edge(this->belt_open_edge());
 			const auto state = instance->calc_print_volume_state(build_volume);
 			outside = state == ModelInstancePVS_Partly_Outside;
 		}
@@ -5238,19 +5300,7 @@ bool PartPlate::set_shape(const Pointfs& shape, const Pointfs& exclude_areas, co
 			calc_vertex_for_icons(3, m_lock_icon);
 			calc_vertex_for_icons(4, m_plate_settings_icon);
 			// ORCA also change bed_icon_count number in calc_vertex_for_icons() after adding or removing icons for circular shaped beds that uses vertical alingment for icons
-			bool dual_bbl = false;
-			PresetBundle* preset = wxGetApp().preset_bundle;
-			dual_bbl = (preset->is_bbl_vendor() && preset->get_printer_extruder_count() == 2);
-			calc_vertex_for_icons(dual_bbl ? 5 : 6, m_plate_filament_map_icon);
-			calc_vertex_for_icons(dual_bbl ? 6 : 5, m_move_front_icon);
-			{
-				auto* is_imex_opt = preset->printers.get_edited_preset().config.option<ConfigOptionBool>("is_imex");
-				if (is_imex_opt && is_imex_opt->value) {
-					int imex_slot = dual_bbl ? 7 : 6;
-					calc_vertex_for_icons(imex_slot, m_imex_mode_icon);
-					calc_vertex_for_imex_warn_badge(imex_slot, m_imex_warn_icon);
-				}
-			}
+			place_filament_map_icons();
 
 			calc_vertex_for_number(0, false, m_plate_idx_icon);
 			// calc vertex for plate name
@@ -5298,16 +5348,18 @@ Polygon PartPlate::get_shared_printable_polygon() const
 }
 
 
-bool PartPlate::belt_open_y() const
+std::optional<BedOpenEdge> PartPlate::belt_open_edge() const
 {
-	// Headless (CLI) plates have no plater and no wxApp behind wxGetApp(); the CLI's own belt
-	// handling lives in Print::validate().
+	// Headless (CLI) plates have no plater and no wxApp behind wxGetApp(); the CLI opens the edge
+	// on its own build volume.
 	if (m_plater == nullptr || wxGetApp().preset_bundle == nullptr)
-		return false;
-	const DynamicPrintConfig &printer = wxGetApp().preset_bundle->printers.get_edited_preset().config;
-	const auto *belt       = printer.option<ConfigOptionBool>("belt_printer");
-	const auto *infinite_y = printer.option<ConfigOptionBool>("belt_printer_infinite_y");
-	return belt != nullptr && belt->value && infinite_y != nullptr && infinite_y->value;
+		return std::nullopt;
+	return BeltTransformPipeline::infinite_axis_edge(wxGetApp().preset_bundle->printers.get_edited_preset().config);
+}
+
+void PartPlate::open_belt_edge(BoundingBoxf3 &box) const
+{
+	BuildVolume::open_edge(box, this->belt_open_edge());
 }
 
 bool PartPlate::contains(const Vec3d& point) const
@@ -5329,7 +5381,7 @@ bool PartPlate::contains(const BoundingBoxf3& bb) const
 	print_volume.min(1) -= Slic3r::BuildVolume::BedEpsilon;
 	print_volume.max(0) += Slic3r::BuildVolume::BedEpsilon;
 	print_volume.max(1) += Slic3r::BuildVolume::BedEpsilon;
-	this->open_belt_y(print_volume);
+	this->open_belt_edge(print_volume);
 	return print_volume.contains(bb);
 }
 
@@ -5342,7 +5394,7 @@ bool PartPlate::intersects(const BoundingBoxf3& bb) const
 	print_volume.min(1) -= Slic3r::BuildVolume::BedEpsilon;
 	print_volume.max(0) += Slic3r::BuildVolume::BedEpsilon;
 	print_volume.max(1) += Slic3r::BuildVolume::BedEpsilon;
-	this->open_belt_y(print_volume);
+	this->open_belt_edge(print_volume);
 	return print_volume.intersects(bb);
 }
 
@@ -5476,6 +5528,26 @@ void PartPlate::update_slice_result_valid_state(bool valid)
     // else repaints the naughty-plate icon otherwise.
     if (changed && m_plater)
         m_plater->mark_plate_toolbar_image_dirty();
+    // Automatic grouping is only authoritative when the slice is complete.
+    if (changed && valid && m_plater && wxIsMainThread() && m_gcode_result &&
+        m_gcode_result->nozzle_group_result && wxGetApp().preset_bundle && wxGetApp().notification_manager()) {
+        const auto full=wxGetApp().preset_bundle->full_config();
+        const auto route=petg_pva_route(*this,full);
+        if (route!=PetgPvaRoute::Absent)
+            BOOST_LOG_TRIVIAL(info) << "PETG/PVA slice nozzle routing: " <<
+                (route==PetgPvaRoute::Shared?"shared":route==PetgPvaRoute::Separate?"separate":"unknown");
+        auto *notifications=wxGetApp().notification_manager();
+        if (route==PetgPvaRoute::Shared) {
+            std::string warning;
+            check_mixture_filament_compatible(full,warning);
+            notifications->push_plater_warning_notification(warning);
+        } else if (route==PetgPvaRoute::Separate) {
+            notifications->push_notification(NotificationType::CustomNotification, NotificationManager::NotificationLevel::RegularNotificationLevel,
+                _u8L("PETG and PVA use separate nozzles in this slice. Check adhesion where the materials meet."));
+        } else if (route==PetgPvaRoute::Pending) {
+            notifications->push_plater_warning_notification(_u8L("PETG and PVA nozzle sharing could not be verified. Check the nozzle assignments before printing."));
+        }
+    }
 }
 
 //update current slice context into backgroud slicing process
@@ -7000,6 +7072,11 @@ int PartPlateList::select_plate(int index)
 	if(m_model)
 		m_model->curr_plate_index = index;
 
+    if (previous_index != index && m_intialized && m_plater != nullptr) {
+        if (GLCanvas3D* canvas = m_plater->get_preview_canvas3D())
+            canvas->get_gcode_viewer().reset_gcode_text_view();
+    }
+
 	//BBS update bed origin
 	if (m_intialized && m_plater) {
 		Vec2d pos = compute_shape_position(index, m_plate_cols);
@@ -7334,6 +7411,23 @@ int PartPlateList::find_instance_belongs(int obj_id, int instance_id)
 
 //notify instance's update, need to refresh the instance in plates
 //newly added or modified
+// Paint changes do not move instances or change their printable bounds.
+void PartPlateList::invalidate_painted_object(int object_index, size_t instance_count)
+{
+    for (PartPlate *plate : m_plate_list) {
+        for (size_t i = 0; i < instance_count; ++i) {
+            if (!plate->contain_instance(object_index, int(i)))
+                continue;
+            plate->update_slice_result_valid_state();
+            plate->thumbnail_data.reset();
+            plate->no_light_thumbnail_data.reset();
+            plate->top_thumbnail_data.reset();
+            plate->pick_thumbnail_data.reset();
+            break;
+        }
+    }
+}
+
 int PartPlateList::notify_instance_update(int obj_id, int instance_id, bool is_new)
 {
 	int ret = 0, index;

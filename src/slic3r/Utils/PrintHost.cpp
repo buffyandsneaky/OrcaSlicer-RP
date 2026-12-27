@@ -1,3 +1,4 @@
+#include "libslic3r/VirtualPrinter.hpp"
 #include "PrintHost.hpp"
 
 #include "libslic3r/Config.hpp"
@@ -63,6 +64,7 @@ PrintHost::~PrintHost() {}
 
 PrintHost* PrintHost::get_print_host(DynamicPrintConfig *config)
 {
+    if (virtual_printer()) return nullptr;
     PrinterTechnology tech = ptFFF;
 
     {
@@ -103,6 +105,7 @@ PrintHost* PrintHost::get_print_host(DynamicPrintConfig *config)
 
 std::string PrintHost::get_print_host_webui(DynamicPrintConfig* config)
 {
+    if (virtual_printer()) return {};
     if (config == nullptr)
         return {};
 
@@ -455,6 +458,7 @@ void PrintHostJobQueue::priv::remove_source()
 
 bool PrintHostJobQueue::upload_job(PrintHostJob &job, PrintHost::ProgressFn progress_fn, PrintHost::ErrorFn error_fn, PrintHost::InfoFn info_fn)
 {
+    if (virtual_printer()) return false;
     // Captured before upload_data is moved into upload() below.
     const std::string upload_filename = job.upload_data.source_path.filename().string();
 
@@ -512,6 +516,7 @@ void PrintHostJobQueue::priv::perform_job(PrintHostJob the_job)
 
 void PrintHostJobQueue::enqueue(PrintHostJob job)
 {
+    if (virtual_printer()) return;
     wxCHECK_RET(!job.empty(), "PrintHostJobQueue: Attempt to enqueue an empty job");
     p->start_bg_thread();
 

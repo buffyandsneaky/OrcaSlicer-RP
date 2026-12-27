@@ -1,3 +1,4 @@
+#include "slic3r/GUI/PaintTrace.hpp"
 #include <array>
 #include <algorithm>
 #include <functional>
@@ -7,6 +8,7 @@
 #include "3DScene.hpp"
 #include "GLShader.hpp"
 #include "GUI_App.hpp"
+#include "FilamentMapPanel.hpp"
 #include "GUI_Colors.hpp"
 #include "Plater.hpp"
 #include "PartPlate.hpp"
@@ -38,6 +40,8 @@
 #include "libslic3r/Point.hpp"
 #include "slic3r/GUI/ImGuiWrapper.hpp"
 #include "libslic3r/Model.hpp"
+#include "libslic3r/PaintedSurface.hpp"
+#include <tbb/parallel_for.h>
 #include "libslic3r/Technologies.hpp"
 #include <optional>
 #include "slic3r/GUI/OpenGLManager.hpp"
@@ -564,7 +568,7 @@ void GLVolume::simple_render(GLShaderProgram* shader, ModelObjectPtrs& model_obj
     ModelObject* model_object = nullptr;
     ModelVolume* model_volume = nullptr;
     do {
-        if ((!printable) || object_idx() >= model_objects.size())
+        if (picking || ban_color_volume || !printable || object_idx() >= model_objects.size())
             break;
         model_object = model_objects[object_idx()];
 
@@ -575,20 +579,68 @@ void GLVolume::simple_render(GLShaderProgram* shader, ModelObjectPtrs& model_obj
             break;
 
         color_volume = true;
-        if (model_volume->mmu_segmentation_facets.timestamp() != mmuseg_ts) {
-            mmuseg_models.clear();
-            std::vector<indexed_triangle_set> its_per_color;
-            model_volume->mmu_segmentation_facets.get_facets(*model_volume, its_per_color);
-            mmuseg_models.resize(its_per_color.size());
-            for (int idx = 0; idx < its_per_color.size(); idx++) {
-                mmuseg_models[idx].init_from(its_per_color[idx]);
+        auto &annotation = model_volume->mmu_segmentation_facets;
+        // Smooth corner normals depend on neighboring faces across chunk
+        // boundaries. Keep the whole surface for that mode and ranged draws.
+        const bool smooth_normals = wxApp::GetInstance() != nullptr && GUI::wxGetApp().app_config &&
+            GUI::wxGetApp().app_config->get_bool(SETTING_OPENGL_PHONG_SMOOTH_NORMALS);
+        const bool can_chunk = !smooth_normals && tverts_range == std::make_pair<size_t, size_t>(0, -1) &&
+            model_volume->mesh().its.indices.size() >= 100000;
+        const bool mesh_changed = mmuseg_mesh.lock() != model_volume->mesh_ptr();
+        if (annotation.timestamp() != mmuseg_ts || can_chunk != mmuseg_chunked || mesh_changed) {
+            const auto revision = can_chunk ? painted_surface_revision(annotation, model_volume->mesh().its.indices.size()) : nullptr;
+            GUI::PaintTrace trace("volume_colors");
+            if (revision) {
+                constexpr size_t pages_per_chunk = 65536 / TriangleSelector::paint_page_size;
+                constexpr size_t states = size_t(EnforcerBlockerType::ExtruderMax) + 1;
+                const size_t pages = revision->pages.size();
+                const size_t chunks = (pages + pages_per_chunk - 1) / pages_per_chunk;
+                const bool full = mesh_changed || !mmuseg_revision || mmuseg_revision->pages.size() != pages;
+                if (full) {
+                    mmuseg_models.clear();
+                    mmuseg_models.resize(chunks * states);
+                }
+                std::vector<size_t> changed;
+                for (size_t chunk = 0; chunk < chunks; ++chunk) {
+                    const size_t first = chunk * pages_per_chunk;
+                    const size_t end = std::min(first + pages_per_chunk, pages);
+                    if (full || !std::equal(revision->pages.begin() + first, revision->pages.begin() + end,
+                                            mmuseg_revision->pages.begin() + first, [](const auto &a, const auto &b) {
+                                                return a == b || a->data == b->data;
+                                            }))
+                        changed.push_back(chunk);
+                }
+                std::vector<std::vector<indexed_triangle_set>> built(changed.size());
+                const TriangleMesh &mesh = model_volume->mesh();
+                tbb::parallel_for(size_t(0), changed.size(), [&](size_t i) {
+                    const size_t first = changed[i] * pages_per_chunk;
+                    built[i] = painted_surface_chunk(mesh, *revision, first, std::min(first + pages_per_chunk, pages));
+                });
+                for (size_t i = 0; i < changed.size(); ++i) {
+                    for (size_t state = 0; state < states; ++state) {
+                        auto &batch = mmuseg_models[changed[i] * states + state];
+                        batch.reset();
+                        if (!built[i][state].indices.empty())
+                            batch.init_from(built[i][state]);
+                    }
+                }
+            } else {
+                mmuseg_models.clear();
+                std::vector<indexed_triangle_set> by_color;
+                annotation.get_facets(*model_volume, by_color);
+                mmuseg_models.resize(by_color.size());
+                for (size_t state = 0; state < by_color.size(); ++state)
+                    if (!by_color[state].indices.empty())
+                        mmuseg_models[state].init_from(by_color[state]);
             }
-
-            mmuseg_ts = model_volume->mmu_segmentation_facets.timestamp();
+            mmuseg_chunked = can_chunk;
+            mmuseg_mesh = model_volume->mesh_ptr();
+            mmuseg_revision = revision;
+            mmuseg_ts = annotation.timestamp();
         }
     } while (0);
 
-    if (color_volume && !picking && !ban_color_volume) {
+    if (color_volume) {
         const bool brighten_selected = selected && !disabled && !force_native_color && !force_neutral_color;
 
         // when force_transparent, we need to keep the alpha
@@ -597,8 +649,9 @@ void GLVolume::simple_render(GLShaderProgram* shader, ModelObjectPtrs& model_obj
                 extruder_color.a(render_color.a());
         }
 
-        for (int idx = 0; idx < mmuseg_models.size(); idx++) {
-            GUI::GLModel &m = mmuseg_models[idx];
+        for (size_t batch = 0; batch < mmuseg_models.size(); ++batch) {
+            int idx = int(batch % (size_t(EnforcerBlockerType::ExtruderMax) + 1));
+            GUI::GLModel &m = mmuseg_models[batch];
             if (!m.is_initialized())
                 continue;
 
@@ -703,6 +756,13 @@ void GLWipeTowerVolume::render()
     glsafe(::glCullFace(GL_BACK));
 
     for (int i = 0; i < m_colors.size(); i++) {
+        bool brimModel = i == m_colors.size() - 1 && m_bShowBrim;
+        if (brimModel)
+        {
+            glsafe(::glEnable(GL_POLYGON_OFFSET_FILL));
+            glsafe(::glPolygonOffset(0.25f, 8.0f));
+        }
+
         if (!picking) {
             ColorRGBA new_color = adjust_color_for_rendering(m_colors[i]);
             this->model_per_colors[i].set_color(new_color);
@@ -710,6 +770,9 @@ void GLWipeTowerVolume::render()
             this->model_per_colors[i].set_color(model.get_color());
         }
         this->model_per_colors[i].render();
+
+        if (brimModel)
+            glsafe(::glDisable(GL_POLYGON_OFFSET_FILL));
     }
     
     if (this->is_left_handed())
@@ -887,7 +950,10 @@ int GLVolumeCollection::load_wipe_tower_preview(
         v.model_per_colors[i].init_from(color_part);
     }
     if (show_brim && !colors.empty())
+    {
+        v.setShowBrim(true);
         v.model_per_colors[slab_count].init_from(brim_slab);
+    }
     v.model.init_from(wipe_tower_shell);
     v.mesh_raycaster = std::make_unique<GUI::MeshRaycaster>(std::make_shared<const TriangleMesh>(wipe_tower_shell));
     v.set_convex_hull(wipe_tower_shell);
@@ -1335,6 +1401,7 @@ bool GLVolumeCollection::check_outside_state(const BuildVolume &build_volume, Mo
     GUI::PartPlate* curr_plate = GUI::wxGetApp().plater()->get_partplate_list().get_selected_plate();
     const Pointfs& pp_bed_shape = curr_plate->get_shape();
     BuildVolume plate_build_volume(pp_bed_shape, build_volume.printable_height(), build_volume.extruder_areas(), build_volume.extruder_heights());
+    plate_build_volume.set_open_edge(curr_plate->belt_open_edge());
     const std::vector<BoundingBoxf3>& exclude_areas = curr_plate->get_exclude_areas();
 
     const DynamicPrintConfig *plater_config = GUI::wxGetApp().plater()->config();
@@ -1530,8 +1597,8 @@ bool GLVolumeCollection::check_outside_state(const BuildVolume &build_volume, Mo
     if (object_results && (extruder_count > 1))
     {
         object_results->mode = curr_plate->get_real_filament_map_mode(plate_project_config);
-        // Only Bambu printers regroup filaments; check the others against the map they print with.
-        const bool supports_filament_grouping = GUI::wxGetApp().preset_bundle->is_bbl_vendor();
+        // Only some printers regroup filaments; check the others against the map they print with.
+        const bool supports_filament_grouping = GUI::selected_printer_groups_filaments();
         if (!supports_filament_grouping && object_results->mode < FilamentMapMode::fmmManual)
             object_results->mode = FilamentMapMode::fmmManual;
         if (object_results->mode < FilamentMapMode::fmmManual)

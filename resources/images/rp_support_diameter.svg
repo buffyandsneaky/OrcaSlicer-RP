@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="336" height="120" viewBox="0 0 336 120">
+<rect width="336" height="120" rx="9" fill="#15283a"/>
+<path d="M168 12V108" stroke="#425669" stroke-width="1.5"/>
+<rect x="26" y="10" width="116" height="11" rx="2" fill="#efbc83"/>
+<rect x="56" y="24" width="56" height="6" rx="2" fill="#58daca"/>
+<path d="M79 34h10L96 100H72Z" fill="#58daca"/>
+<path d="M84 34v66" stroke="#147367" fill="none" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M72 109h24m-5 -4l5 4 -5 4M77 105l-5 4 5 4" stroke="#ffda68" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M76 40h16m-5 -4l5 4 -5 4M81 36l-5 4 5 4" stroke="#ffda68" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="194" y="10" width="116" height="11" rx="2" fill="#efbc83"/>
+<rect x="224" y="24" width="56" height="6" rx="2" fill="#58daca"/>
+<path d="M247 34h10L288 100H216Z" fill="#58daca"/>
+<path d="M252 34v66" stroke="#147367" fill="none" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M216 109h72m-5 -4l5 4 -5 4M221 105l-5 4 5 4" stroke="#ffda68" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M244 40h16m-5 -4l5 4 -5 4M249 36l-5 4 5 4" stroke="#ffda68" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+
+</svg>

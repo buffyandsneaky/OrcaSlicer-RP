@@ -1,4 +1,5 @@
 #include "GLGizmoSimplify.hpp"
+#include "GLGizmoMmuSegmentation.hpp"
 #include "slic3r/GUI/GLCanvas3D.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
 #include "slic3r/GUI/ImGuiWrapper.hpp"
@@ -133,21 +134,32 @@ void GLGizmoSimplify::add_simplify_suggestion_notification(
     if (big_ids.empty()) return;
 
     for (size_t object_id : big_ids) {
-        std::string t = GUI::format(_L(
-            "Processing model '%1%' with more than 1M triangles "
-            "could be slow. It is highly recommended to simplify the model."), objects[object_id]->name);
-        std::string hypertext = _u8L("Simplify model");
-
+        const bool can_paint = wxGetApp().filaments_cnt() > 1 &&
+            wxGetApp().preset_bundle->printers.get_edited_preset().printer_technology() == ptFFF;
+        std::string t = can_paint
+            ? GUI::format(_L("High triangle count detected in %1%. Consider using Regional Painting to improve painting performance without reducing model detail."), objects[object_id]->name)
+            : GUI::format(_L("High triangle count detected in %1%. Simplify the mesh, or add a filament to use Regional Painting without reducing model detail."), objects[object_id]->name);
+        std::string hypertext = can_paint ? _u8L("Enable Regional Painting") : _u8L("Simplify model");
+        const ObjectID id = objects[object_id]->id();
         std::function<bool(wxEvtHandler *)> open_simplify =
-            [object_id](wxEvtHandler *) {
+            [id, can_paint](wxEvtHandler *) {
                 auto plater = wxGetApp().plater();
-                if (object_id >= plater->model().objects.size()) return true;
-
+                const auto &objects = plater->model().objects;
+                const auto it = std::find_if(objects.begin(), objects.end(), [id](const ModelObject *o){ return o->id() == id; });
+                if (it == objects.end()) return true;
+                const auto object_id = size_t(it - objects.begin());
                 Selection &selection = plater->canvas3D()->get_selection();
                 selection.clear();
                 selection.add_object((unsigned int) object_id);
 
                 auto &manager = plater->get_view3D_canvas3D()->get_gizmos_manager();
+                if (can_paint) {
+                    if (manager.get_current_type() != GLGizmosManager::MmSegmentation && !manager.open_gizmo(GLGizmosManager::MmSegmentation))
+                        return false;
+                    if (auto *painter = dynamic_cast<GLGizmoMmuSegmentation*>(manager.get_current()))
+                        painter->enable_region_selection();
+                    return true;
+                }
                 bool  close_notification = true;
                 if(!manager.open_gizmo(GLGizmosManager::Simplify))
                     return close_notification;

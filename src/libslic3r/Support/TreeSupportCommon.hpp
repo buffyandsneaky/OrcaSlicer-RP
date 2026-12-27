@@ -51,6 +51,12 @@ enum class InterfacePreference
     Nothing
 };
 
+// A vertical-only tree has no room for the usual margin below the maximum.
+inline double preferred_branch_angle(double degrees, double maximum_radians)
+{
+    return std::clamp(degrees * M_PI / 180., 0., std::max(0., maximum_radians - EPSILON));
+}
+
 struct TreeSupportMeshGroupSettings {
     TreeSupportMeshGroupSettings() = default;
     explicit TreeSupportMeshGroupSettings(const PrintObject &print_object)
@@ -102,7 +108,7 @@ struct TreeSupportMeshGroupSettings {
         this->support_roof_line_distance = scaled<coord_t>(config.support_interface_spacing.value) + this->support_roof_line_width;
         this->support_tree_branch_distance = scaled<coord_t>(config.tree_support_branch_distance_organic.value);
         this->support_tree_angle          = std::clamp<double>(config.tree_support_branch_angle_organic * M_PI / 180., 0., 0.5 * M_PI - EPSILON);
-        this->support_tree_angle_slow     = std::clamp<double>(config.tree_support_angle_slow * M_PI / 180., 0., this->support_tree_angle - EPSILON);
+        this->support_tree_angle_slow     = preferred_branch_angle(config.tree_support_angle_slow.value, support_tree_angle);
         this->support_tree_branch_diameter = scaled<coord_t>(config.tree_support_branch_diameter_organic.value);
         this->support_tree_branch_diameter_angle  = std::clamp<double>(config.tree_support_branch_diameter_angle * M_PI / 180., 0., 0.5 * M_PI - EPSILON);
         this->support_tree_top_rate       = config.tree_support_top_rate.value; // percent

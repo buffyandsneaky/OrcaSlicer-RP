@@ -6,6 +6,17 @@
 #include <catch2/matchers/catch_matchers.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 #include "libslic3r/TriangleSelector.hpp"
+#include "libslic3r/Model.hpp"
+#include "libslic3r/PaintedSurface.hpp"
+#include "libslic3r/AABBMesh.hpp"
+#include "libslic3r/PaintRegionSelection.hpp"
+#include "libslic3r/PaintViewport.hpp"
+#include "libslic3r/PaintViewportRaster.hpp"
+#include <chrono>
+#include <iostream>
+#include <ratio>
+#include <atomic>
+#include <limits>
 #include "libslic3r/TriangleMesh.hpp"
 #include "libslic3r/Geometry.hpp"
 #include "libslic3r/Point.hpp"
@@ -28,6 +39,19 @@ using namespace Slic3r;
 // A sphere gives well over ExtruderMax original facets, so every extruder state can be assigned
 // to a facet of its own without any splitting getting in the way.
 static TriangleMesh test_mesh() { return make_sphere(5., 2 * PI / 24); }
+
+TEST_CASE("A stationary drag has the footprint of one brush dab", "[TriangleSelector]")
+{
+    const Vec3f center(1.f, 2.f, 3.f);
+    const Vec3f eye(1.f, 2.f, 15.f);
+    for (auto type : {TriangleSelector::CursorType::CIRCLE, TriangleSelector::CursorType::SPHERE}) {
+        auto brush = TriangleSelector::DoublePointCursor::cursor_factory(center, center, eye, 0.23f, type,
+                                                                          Transform3d::Identity(), {});
+        REQUIRE(brush->is_mesh_point_inside(center));
+        REQUIRE_FALSE(brush->is_mesh_point_inside(center + Vec3f(1.f, 0.f, 0.f)));
+        REQUIRE_FALSE(brush->is_mesh_point_inside(center + Vec3f(20.f, 30.f, 0.f)));
+    }
+}
 
 // Read the nibble_idx-th 4-bit group of a serialized bitstream, least significant bit first.
 static int nibble_at(const std::vector<bool> &bitstream, size_t nibble_idx)
@@ -626,6 +650,21 @@ TEST_CASE("Connected planar fill takes the parallel faces it encloses", "[Triang
         REQUIRE(planar_paint(selector, 0, 0.f, true) == facets_of({PlateTop, Island}));
     }
 
+    SECTION("a full regional mask keeps the enclosed island inside the fill") {
+        auto mask = std::make_shared<TriangleSelector::FacetMask>(mesh.its.indices.size());
+        mask->set();
+        selector.set_paint_region(mask);
+        REQUIRE(planar_paint(selector, 0, 0.f, true) == facets_of({PlateTop, Island}));
+    }
+
+    SECTION("a locked groove blocks propagation from the plate into the island") {
+        auto mask = std::make_shared<TriangleSelector::FacetMask>(mesh.its.indices.size());
+        for (int f : facets_of({PlateTop, Island}))
+            mask->set(f);
+        selector.set_paint_region(mask);
+        REQUIRE(planar_paint(selector, 0, 1.5f, true) == facets_of({PlateTop}));
+    }
+
     SECTION("the groove too once it is within the plane offset") {
         REQUIRE(planar_paint(selector, 0, 1.5f, true) == facets_of({PlateTop, GrooveWall, GrooveFloor, IslandWall, Island}));
     }
@@ -774,4 +813,551 @@ TEST_CASE("A brush splits a scaled-down mesh as finely as the same mesh at full 
     CAPTURE(full_size, scaled_down);
     REQUIRE(full_size > 0);
     CHECK(scaled_down < 2 * full_size);
+}
+
+TEST_CASE("A regional brush preserves locked original faces and their paint", "[TriangleSelector]")
+{
+    const TriangleMesh mesh = make_cube(2.f, 2.f, 2.f);
+    TriangleSelector selector(mesh);
+    TriangleSelector expected(mesh);
+    selector.set_facet(1, EnforcerBlockerType::Extruder2);
+    expected.set_facet(1, EnforcerBlockerType::Extruder2);
+    TriangleSelector::FacetMask mask(mesh.its.indices.size());
+    mask.set(0);
+    const Transform3d trafo = Transform3d::Identity();
+    const Vec3f source(1.f, 1.f, 10.f);
+    auto stroke = [&](int start) {
+        auto cursor = std::make_unique<TriangleSelector::Sphere>(Vec3f(1.f, 1.f, 1.f), source, 10.f, trafo,
+                                                                 TriangleSelector::ClippingPlane());
+        selector.select_patch(start, std::move(cursor), EnforcerBlockerType::Extruder3, trafo, true, 0.f, Vec3f::UnitZ(), false, &mask);
+        CHECK(selector.serialize() == expected.serialize());
+    };
+    SECTION("a brush covering the whole cube edits only the active face") {
+        expected.set_facet(0, EnforcerBlockerType::Extruder3);
+        stroke(0);
+    }
+    SECTION("starting on a locked face leaves the whole edit unchanged") { stroke(1); }
+    SECTION("an empty region locks all faces") { mask.reset(); stroke(0); }
+    SECTION("a mask for a different number of originals cannot enable painting") { mask.resize(1); stroke(0); }
+}
+
+TEST_CASE("A height-range brush finds disconnected editable faces in its band", "[TriangleSelector]")
+{
+    const TriangleMesh mesh = make_cube(2.f, 2.f, 2.f);
+    TriangleSelector selector(mesh);
+    TriangleSelector expected(mesh);
+    TriangleSelector::FacetMask mask(mesh.its.indices.size());
+    mask.set(0);
+    mask.set(mesh.its.indices.size() - 1);
+    const Transform3d trafo = Transform3d::Identity();
+    auto cursor = std::make_unique<TriangleSelector::HeightRange>(-1.f, Vec3f(1.f, 1.f, 10.f), 4.f, trafo, TriangleSelector::ClippingPlane());
+    selector.select_patch(1, std::move(cursor), EnforcerBlockerType::Extruder3, trafo, true, 0.f, Vec3f::UnitZ(), false, &mask);
+    expected.set_facet(0, EnforcerBlockerType::Extruder3);
+    expected.set_facet(int(mesh.its.indices.size() - 1), EnforcerBlockerType::Extruder3);
+    CHECK(selector.serialize() == expected.serialize());
+}
+
+TEST_CASE("A regional brush keeps subdivided paint on its selected original face", "[TriangleSelector]")
+{
+    const TriangleMesh mesh = make_cube(2.f, 2.f, 2.f);
+    TriangleSelector selector(mesh);
+    TriangleSelector::FacetMask mask(mesh.its.indices.size());
+    mask.set(0);
+    const auto &indices = mesh.its.indices.front();
+    const Vec3f center = (mesh.its.vertices[indices[0]] + mesh.its.vertices[indices[1]] + mesh.its.vertices[indices[2]]) / 3.f;
+    const Transform3d trafo = Transform3d::Identity();
+    auto cursor = std::make_unique<TriangleSelector::Sphere>(center, center + Vec3f(0.f, 0.f, 5.f), 0.4f, trafo,
+                                                             TriangleSelector::ClippingPlane());
+    selector.select_patch(0, std::move(cursor), EnforcerBlockerType::Extruder3, trafo, true, 0.f, Vec3f::UnitZ(), false, &mask);
+    std::vector<int> sources;
+    const auto painted = selector.get_facets_strict(EnforcerBlockerType::Extruder3, &sources);
+    REQUIRE(painted.indices.size() > 1);
+    REQUIRE(sources.size() == painted.indices.size());
+    CHECK(std::all_of(sources.begin(), sources.end(), [](int source) { return source == 0; }));
+}
+
+TEST_CASE("Regional fill, remap and erase retain locked paint trees", "[TriangleSelector][RegionalPainting]")
+{
+    const TriangleMesh mesh = make_cube(2.f, 2.f, 2.f);
+    TriangleSelector actual(mesh), expected(mesh);
+    const auto center = [&](int i) -> Vec3f {
+        const auto &f = mesh.its.indices[i];
+        return (mesh.its.vertices[f[0]] + mesh.its.vertices[f[1]] + mesh.its.vertices[f[2]]) / 3.f;
+    };
+    const Transform3d transform = Transform3d::Identity();
+    const TriangleSelector::ClippingPlane plane;
+    for (auto *selector : {&actual, &expected}) {
+        auto cursor = std::make_unique<TriangleSelector::Sphere>(center(1), center(1) + Vec3f::UnitZ(), 0.25f, transform, plane);
+        selector->select_patch(1, std::move(cursor), EnforcerBlockerType::Extruder3, transform, true);
+    }
+    REQUIRE(actual.get_facets(EnforcerBlockerType::Extruder3).indices.size() > 1);
+    auto mask = std::make_shared<TriangleSelector::FacetMask>(mesh.its.indices.size());
+    mask->set(0);
+    actual.set_paint_region(mask);
+    SECTION("smart fill only reaches editable originals") {
+        actual.seed_fill_select_triangles(center(0), 0, transform, plane, 180.f);
+        actual.seed_fill_apply_on_triangles(EnforcerBlockerType::Extruder2);
+        CHECK(actual.seed_fill_originals() == *mask);
+        actual.seed_fill_unselect_all_triangles();
+        CHECK(actual.seed_fill_originals().none());
+        expected.set_facet(0, EnforcerBlockerType::Extruder2);
+        CHECK(actual.serialize() == expected.serialize());
+    }
+    SECTION("bucket fill only reaches editable descendants") {
+        actual.bucket_fill_select_triangles(center(0), 0, plane, -1.f, true, true);
+        actual.seed_fill_apply_on_triangles(EnforcerBlockerType::Extruder2);
+        expected.set_facet(0, EnforcerBlockerType::Extruder2);
+        CHECK(actual.serialize() == expected.serialize());
+    }
+    SECTION("switching masks discards a previous fill preview") {
+        actual.bucket_fill_select_triangles(center(0), 0, plane, -1.f, true, true);
+        actual.set_paint_region(std::make_shared<TriangleSelector::FacetMask>(mesh.its.indices.size()));
+        actual.seed_fill_apply_on_triangles(EnforcerBlockerType::Extruder2);
+        CHECK(actual.serialize() == expected.serialize());
+    }
+    SECTION("replace changes only editable assignments") {
+        EnforcerBlockerStateMap remap;
+        for (size_t i = 0; i < remap.size(); ++i)
+            remap[i] = EnforcerBlockerType::Extruder2;
+        actual.remap_triangle_state(remap);
+        expected.set_facet(0, EnforcerBlockerType::Extruder2);
+        CHECK(actual.serialize() == expected.serialize());
+    }
+    SECTION("replacement visits the painted leaves of a selected split face") {
+        auto selected = std::make_shared<TriangleSelector::FacetMask>(mesh.its.indices.size());
+        selected->set(1);
+        actual.set_paint_region(selected);
+        EnforcerBlockerStateMap remap;
+        for (size_t i = 0; i < remap.size(); ++i)
+            remap[i] = EnforcerBlockerType(i);
+        remap[size_t(EnforcerBlockerType::Extruder3)] = EnforcerBlockerType::Extruder2;
+        actual.remap_triangle_state(remap);
+        auto cursor = std::make_unique<TriangleSelector::Sphere>(center(1), center(1) + Vec3f::UnitZ(), 0.25f, transform, plane);
+        expected.select_patch(1, std::move(cursor), EnforcerBlockerType::Extruder2, transform, true);
+        CHECK(actual.serialize() == expected.serialize());
+    }
+    SECTION("regional erase preserves locked subdivisions") {
+        actual.set_facet(0, EnforcerBlockerType::Extruder2);
+        actual.erase_paint();
+        expected.set_facet(0, EnforcerBlockerType::NONE);
+        CHECK(actual.serialize() == expected.serialize());
+    }
+}
+
+TEST_CASE("Regional visibility and filtered picking share edges without cracks", "[TriangleSelector][region]")
+{
+    indexed_triangle_set plates;
+    plates.vertices = {{-12,-1.5f,-12}, {12,-1.5f,-12}, {12,-1.5f,12}, {-12,-1.5f,12},
+                       {-12,1.5f,-12}, {12,1.5f,-12}, {12,1.5f,12}, {-12,1.5f,12}};
+    plates.indices = {{0,1,3}, {1,2,3}, {4,5,6}, {4,6,7}};
+    const AABBMesh tree(plates);
+    const auto all = [](size_t, const Vec3d &) { return true; };
+    const Vec3d target(-4., 1.5, 4.);
+    for (double depth : {-13.134, -100.0001, -894.094, -1750.3156}) {
+        const Vec3d origin(0., depth, 0.), ray = (target - origin).normalized();
+        const double limit = (target - origin).norm() - 1e-5;
+        for (double dx : {-1e-12, 0., 1e-12}) {
+            const auto hit = tree.query_paint_surface(origin + Vec3d(dx,0,0), ray, limit, all);
+            REQUIRE(hit.is_hit());
+            CHECK(hit.face() < 2);
+            CHECK(std::abs(hit.position().y() + 1.5) < 1e-9);
+        }
+        const auto rear = tree.query_paint_surface(origin, ray, limit + .1,
+            [](size_t f, const Vec3d &p) { return f >= 2 && p.y() > 0.; });
+        REQUIRE(rear.is_hit());
+        CHECK(rear.face() >= 2);
+        CHECK_FALSE(tree.query_paint_surface(origin, ray, limit,
+            [](size_t f, const Vec3d &) { return f >= 2; }).is_hit());
+    }
+    const auto corner = tree.query_paint_surface(Vec3d(12,-3,12), Vec3d::UnitY(), 10., all);
+    REQUIRE(corner.is_hit());
+    CHECK_FALSE(tree.query_paint_surface(Vec3d(13,-3,12), Vec3d::UnitY(), 10., all).is_hit());
+}
+
+TEST_CASE("Regional candidates conservatively contain the brute force selection", "[TriangleSelector][region]")
+{
+    const TriangleMesh mesh = make_sphere(5., 2 * PI / 96);
+    const AABBMesh tree(mesh);
+    // Oblique side planes intersect triangle edges and cut through both hemispheres.
+    const std::array<Vec4d, 6> planes = {Vec4d(1., .1, 0., .3), Vec4d(-1., .1, 0., 1.2),
+        Vec4d(.2, 1., 0., .7), Vec4d(.2, -1., 0., .7), Vec4d(0., 0., 1., 8.), Vec4d(0., 0., -1., 8.)};
+    TriangleSelector::FacetMask candidates(mesh.its.indices.size());
+    tree.visit_frustum(planes, [&](size_t i) { candidates.set(i); });
+    size_t hits = 0, missed = 0;
+    for (size_t i = 0; i < mesh.its.indices.size(); ++i) {
+        const auto &f = mesh.its.indices[i];
+        const Vec3d center = (mesh.its.vertices[f[0]] + mesh.its.vertices[f[1]] + mesh.its.vertices[f[2]]).cast<double>() / 3.;
+        if (std::all_of(planes.begin(), planes.end(), [&](const Vec4d &plane) { return plane.dot(center.homogeneous()) >= 0.; })) {
+            ++hits;
+            missed += !candidates.test(i);
+        }
+    }
+    CHECK(hits > 0);
+    CHECK(missed == 0);
+    CHECK(candidates.count() < mesh.its.indices.size() / 4);
+
+    // An entirely enclosed parent may omit all remaining plane tests. Every
+    // original must still be visited exactly once, including the back side.
+    std::array<Vec4d, 6> enclosing;
+    for (size_t i = 0; i < enclosing.size(); ++i) {
+        enclosing[i] = Vec4d(0., 0., 0., 6.);
+        enclosing[i][i / 2] = i % 2 ? -1. : 1.;
+    }
+    candidates.reset();
+    size_t visits = 0;
+    tree.visit_frustum(enclosing, [&](size_t i) { candidates.set(i); ++visits; });
+    CHECK(candidates.all());
+    CHECK(visits == candidates.size());
+}
+
+TEST_CASE("Sparse commits preserve paint on distant original-face pages", "[TriangleSelector][region]")
+{
+    const TriangleMesh mesh = make_sphere(5., 2 * PI / 128);
+    REQUIRE(mesh.its.indices.size() > 8192);
+    TriangleSelector selector(mesh);
+    const int last = int(mesh.its.indices.size()) - 1;
+    selector.set_facet(last, EnforcerBlockerType::Extruder2);
+    selector.set_facet(1, EnforcerBlockerType::Extruder1);
+    const auto before = selector.serialize();
+    selector.acknowledge_model_paint();
+    auto mask = std::make_shared<TriangleSelector::FacetMask>(mesh.its.indices.size());
+    mask->set(1);
+    selector.set_paint_region(mask);
+    selector.set_facet(1, EnforcerBlockerType::Extruder1);
+    CHECK_FALSE(selector.model_paint_changed());
+    selector.erase_paint();
+    CHECK(selector.model_paint_changed());
+    const auto after = selector.serialize();
+    REQUIRE(after.triangles_to_split.size() == 1);
+    CHECK(after.triangles_to_split.front().triangle_idx == last);
+    selector.deserialize(before);
+    CHECK(selector.serialize() == before);
+    auto committed = selector.serialize_for_model({}, 1);
+    selector.acknowledge_model_paint(2);
+    selector.set_facet(1, EnforcerBlockerType::Extruder32);
+    auto next = selector.serialize_for_model(committed, 2);
+    CHECK(next == selector.serialize());
+    CHECK(next.used_states == selector.serialize().used_states);
+    selector.acknowledge_model_paint(3);
+    selector.set_facet(last, EnforcerBlockerType::NONE);
+    auto removed = selector.serialize_for_model(next, 3);
+    CHECK(removed.used_states == selector.serialize().used_states);
+    CHECK(removed == selector.serialize());
+    // A different model revision cannot supply ranges to this cache.
+    CHECK(selector.serialize_for_model({}, 9) == selector.serialize());
+    selector.reset();
+    CHECK(selector.serialize().triangles_to_split.empty());
+}
+
+TEST_CASE("Concave lasso and swept brush preserve gaps and include their boundary", "[TriangleSelector][region]")
+{
+    using namespace PaintRegionSelection;
+    const std::vector<Vec2d> path{{0, 0}, {5, 0}, {5, 2}, {2, 2}, {2, 5}, {0, 5}};
+    CHECK(inside_lasso(path, Vec2d(1, 4)));
+    CHECK(inside_lasso(path, Vec2d(4, 1)));
+    CHECK(inside_lasso(path, Vec2d(2, 4)));
+    CHECK_FALSE(inside_lasso(path, Vec2d(4, 4)));
+    const std::vector<Vec2d> stroke{{0, 0}, {0, 0}, {10, 0}};
+    CHECK(inside_brush(stroke, Vec2d(5, 1), 1.));
+    CHECK(inside_brush(stroke, Vec2d(10.5, 0), 1.));
+    CHECK_FALSE(inside_brush(stroke, Vec2d(5, 1.1), 1.));
+    CHECK_FALSE(inside_brush({}, Vec2d::Zero(), 1.));
+}
+
+TEST_CASE("Selection expansion and erosion advance by exactly one edge ring", "[TriangleSelector][region]")
+{
+    using namespace PaintRegionSelection;
+    const std::vector<Vec3i32> adjacency{{1, -1, -1}, {0, 2, -1}, {1, 3, -1}, {2, -1, -1}};
+    Mask region(4);
+    region.set(0);
+    resize_one_ring(region, adjacency, true);
+    CHECK(region.count() == 2);
+    CHECK(region.test(1));
+    CHECK_FALSE(region.test(2));
+    resize_one_ring(region, adjacency, true);
+    CHECK(region.count() == 3);
+    resize_one_ring(region, adjacency, false);
+    CHECK(region.none());
+    const std::vector<Vec3i32> closed{{1, 2, 3}, {0, 2, 3}, {0, 1, 3}, {0, 1, 2}};
+    region.set();
+    resize_one_ring(region, closed, false);
+    CHECK(region.all());
+    region.reset(0);
+    resize_one_ring(region, closed, false);
+    CHECK(region.none());
+}
+
+TEST_CASE("Localized paint revisions share locked pages and round-trip canonical trees", "[TriangleSelector][PaintPages]")
+{
+    using State = EnforcerBlockerType;
+    Model model;
+    ModelVolume *volume = model.add_object()->add_volume(make_sphere(5., 2 * PI / 128));
+    auto &annotation = volume->mmu_segmentation_facets;
+    const auto &mesh = volume->mesh();
+    const int page_size = TriangleSelector::paint_page_size;
+    REQUIRE(mesh.its.indices.size() > size_t(2 * page_size));
+    TriangleSelector selector(mesh);
+    selector.set_facet(0, State::Extruder16);
+    selector.set_facet(page_size, State::Extruder2);
+    const auto original = selector.serialize();
+    annotation.set_data(selector.serialize());
+    const auto encoded = annotation.get_triangle_as_string(0);
+    const auto initial_timestamp = annotation.timestamp();
+    annotation.prepare_paint_pages(mesh.its.indices.size());
+    REQUIRE(annotation.paint_revision());
+    CHECK(annotation.get_data() == original);
+    CHECK(annotation.timestamp() == initial_timestamp);
+    selector.acknowledge_model_paint(initial_timestamp);
+    auto old = annotation.paint_revision();
+    selector.set_facet(page_size, State::Extruder3);
+    REQUIRE(annotation.set_paint_pages(selector));
+    auto edited = annotation.paint_revision();
+    REQUIRE(edited->pages[0] == old->pages[0]);
+    REQUIRE(edited->pages[1] != old->pages[1]);
+    CHECK(edited->pages[2] == old->pages[2]);
+    CHECK(annotation.get_data() == selector.serialize());
+    CHECK(annotation.get_triangle_as_string(0) == encoded);
+    std::vector<int> expected_extruders{3, 16};
+    if (volume->extruder_id() > 0)
+        expected_extruders.push_back(volume->extruder_id());
+    CHECK(volume->get_extruders() == expected_extruders);
+    CHECK_FALSE(annotation.used_states()[size_t(State::Extruder2)]);
+    CHECK(annotation.used_states()[size_t(State::Extruder3)]);
+    CHECK(old->flat() == original);
+    selector.restore_page(1, old->pages[1]->data, State::ExtruderMax);
+    CHECK(selector.serialize() == original);
+    selector.restore_page(1, edited->pages[1]->data, State::ExtruderMax);
+    CHECK(selector.serialize() == annotation.get_data());
+    selector.acknowledge_model_paint(annotation.timestamp());
+    CHECK_FALSE(annotation.set_paint_pages(selector));
+    annotation.reset();
+    CHECK(annotation.empty());
+    CHECK_FALSE(annotation.used_states()[size_t(State::Extruder16)]);
+}
+
+TEST_CASE("Normal-view chunks preserve colored subdivided triangles and winding", "[TriangleSelector][PaintPages]")
+{
+    Model model;
+    auto *volume = model.add_object()->add_volume(make_sphere(5., 2 * PI / 128));
+    const auto &mesh = volume->mesh();
+    const int root = TriangleSelector::paint_page_size - 1;
+    TriangleSelector selector(mesh);
+    selector.set_facet(root + 1, EnforcerBlockerType::ExtruderMax);
+    const auto &f = mesh.its.indices[root];
+    const Vec3f center = (mesh.its.vertices[f(0)] + mesh.its.vertices[f(1)] + mesh.its.vertices[f(2)]) / 3.f;
+    const Transform3d transform = Transform3d::Identity();
+    auto cursor = std::make_unique<TriangleSelector::Sphere>(center, center + Vec3f::UnitZ(), .1f,
+                                                           transform, TriangleSelector::ClippingPlane());
+    selector.select_patch(root, std::move(cursor), EnforcerBlockerType::Extruder3, transform, true);
+    auto &annotation = volume->mmu_segmentation_facets;
+    annotation.set_data(selector.serialize());
+    const auto revision = painted_surface_revision(annotation, mesh.its.indices.size());
+    REQUIRE(revision);
+    REQUIRE_FALSE(annotation.paint_revision());
+    std::vector<indexed_triangle_set> whole;
+    annotation.get_facets(*volume, whole);
+    const auto flat_extruders = volume->get_extruders();
+    annotation.prepare_paint_pages(mesh.its.indices.size());
+    REQUIRE(annotation.paint_revision());
+    CHECK(volume->get_extruders() == flat_extruders);
+    using Face = std::array<float, 9>;
+    auto append = [](std::vector<Face> &out, const indexed_triangle_set &its) {
+        for (const auto &triangle : its.indices) {
+            Face face;
+            for (int i = 0; i < 3; ++i)
+                std::copy_n(its.vertices[triangle(i)].data(), 3, face.begin() + 3 * i);
+            out.emplace_back(face);
+        }
+    };
+    std::vector<std::vector<Face>> chunked(whole.size());
+    for (size_t page = 0; page < revision->pages.size(); ++page) {
+        const auto chunk = painted_surface_chunk(mesh, *revision, page, page + 1);
+        REQUIRE(chunk.size() == whole.size());
+        for (size_t state = 0; state < chunk.size(); ++state)
+            append(chunked[state], chunk[state]);
+    }
+    REQUIRE(!chunked[size_t(EnforcerBlockerType::Extruder3)].empty());
+    for (size_t state = 0; state < whole.size(); ++state) {
+        std::vector<Face> expected;
+        append(expected, whole[state]);
+        std::sort(expected.begin(), expected.end());
+        std::sort(chunked[state].begin(), chunked[state].end());
+        CHECK(chunked[state] == expected);
+    }
+}
+
+
+TEST_CASE("Automatic coverage includes clipped slivers at every viewport edge", "[TriangleSelector][PaintViewport]")
+{
+    const int axis = GENERATE(0, 1);
+    const double sign = GENERATE(-1., 1.);
+    const Vec2i32 size(35, 37);
+    const Matrix4d projection = Matrix4d::Identity();
+    PaintViewport::Polygon triangle;
+    triangle.points[0] = Vec3d(.13, .17, 0.);
+    triangle.points[1] = Vec3d(.42, .56, 0.);
+    triangle.points[2] = Vec3d(.61, .41, 0.);
+    triangle.points[0][axis] = sign * .9999;
+    triangle.points[1][axis] = triangle.points[2][axis] = sign * 1.5;
+    bool visible = false;
+    for (int y = 0; y < size.y(); y += PaintViewport::tile_size)
+        for (int x = 0; x < size.x(); x += PaintViewport::tile_size) {
+            const PaintViewport::Tile tile{x, y, std::min(32, size.x()-x), std::min(32, size.y()-y)};
+            auto clipped = triangle;
+            for (const auto &p : tile.planes(projection, size))
+                if (!clipped.clip(p)) break;
+            if (clipped.count < 3) continue;
+            PaintViewport::Coverage coverage;
+            coverage.clear();
+            coverage.add(clipped, projection, size, tile, {0, 7});
+            coverage.resolve(tile, std::atomic_bool{false}, [&](auto face) { visible |= face.index == 7; });
+        }
+    REQUIRE(visible);
+}
+
+TEST_CASE("Automatic depth resolves overlapping parts and rejects canceled samples", "[TriangleSelector][PaintViewport]")
+{
+    const Vec2i32 size(32, 32);
+    const PaintViewport::Tile tile{0, 0, 32, 32};
+    PaintViewport::Coverage coverage;
+    coverage.clear();
+    for (int part : {1, 0}) {
+        PaintViewport::Polygon triangle;
+        triangle.points[0] = Vec3d(-.5, -.5, part * .5);
+        triangle.points[1] = Vec3d(.5, -.5, part * .5);
+        triangle.points[2] = Vec3d(.5, .5, part * .5);
+        coverage.add(triangle, Matrix4d::Identity(), size, tile, {part, 0});
+    }
+    const bool cancel = GENERATE(true, false);
+    int parts = 0;
+    coverage.resolve(tile, std::atomic_bool{cancel}, [&](auto face) { parts |= 1 << face.part; });
+    REQUIRE(parts == (cancel ? 0 : 1));
+}
+
+TEST_CASE("Automatic coverage clips before the perspective divide and respects height cuts", "[TriangleSelector][PaintViewport]")
+{
+    Matrix4d projection = Matrix4d::Identity();
+    projection(3, 2) = -1.;
+    const Vec2i32 size(32, 32);
+    const PaintViewport::Tile tile{0, 0, 32, 32};
+    PaintViewport::Polygon triangle;
+    const bool edge_on = GENERATE(true, false);
+    triangle.points[0] = Vec3d(-.3, 0., 0.);
+    triangle.points[1] = Vec3d(.3, 0., 0.);
+    triangle.points[2] = Vec3d(0., edge_on ? 0. : .8, 2.);
+    for (const auto &plane : tile.planes(projection, size))
+        REQUIRE(triangle.clip(plane));
+    REQUIRE(triangle.count == 4);
+    REQUIRE(triangle.clip(Vec4d(0., 0., 1., -.49)));
+    auto hidden = triangle;
+    REQUIRE_FALSE(hidden.clip(Vec4d(0., 0., -1., .48)));
+    PaintViewport::Coverage coverage;
+    coverage.clear();
+    coverage.add(triangle, projection, size, tile, {0, 9});
+    bool visible = false;
+    coverage.resolve(tile, std::atomic_bool{false}, [&](auto face) { visible |= face.index == 9; });
+    REQUIRE(visible == !edge_on);
+}
+
+TEST_CASE("Automatic height clipping preserves an unlimited upper plane above the bed", "[TriangleSelector][PaintViewport]")
+{
+    Matrix4d world = Matrix4d::Identity();
+    world(2,3) = 125.;
+    const auto planes = PaintViewport::height_planes(world, {0., std::numeric_limits<double>::max()});
+    REQUIRE(planes[0].has_value());
+    REQUIRE_FALSE(planes[1].has_value());
+    PaintViewport::Polygon p;
+    p.points[0] = Vec3d(-1., -1., 0.);
+    p.points[1] = Vec3d(1., -1., 0.);
+    p.points[2] = Vec3d(1., 1., 0.);
+    REQUIRE(p.clip(*planes[0]));
+    const auto cut = PaintViewport::height_planes(world, {0., 124.});
+    REQUIRE(cut[1].has_value());
+    REQUIRE_FALSE(p.clip(*cut[1]));
+}
+
+TEST_CASE("Roundoff on a shared silhouette cannot expose a hidden plate", "[TriangleSelector][PaintViewport]")
+{
+    const PaintViewport::Tile tile{0, 0, 32, 32};
+    PaintViewport::Coverage coverage;
+    coverage.clear();
+    for (int part : {0, 1}) {
+        const double edge = part == 0 ? .5 - 1.e-15 : .5;
+        PaintViewport::Polygon p;
+        p.points[0] = Vec3d(-.5, -.5, part * .5);
+        p.points[1] = Vec3d(edge, -.5, part * .5);
+        p.points[2] = Vec3d(edge, .5, part * .5);
+        coverage.add(p, Matrix4d::Identity(), {32, 32}, tile, {part, 0});
+    }
+    int parts = 0;
+    coverage.resolve(tile, std::atomic_bool{false}, [&](auto face) { parts |= 1 << face.part; });
+    REQUIRE(parts == 1);
+}
+
+static TriangleMesh organic(int sides, int rows)
+{
+    constexpr double pi = 3.14159265358979323846;
+    indexed_triangle_set its;
+    its.vertices.reserve(size_t(sides) * rows + 2);
+    its.indices.reserve(size_t(2) * sides * rows);
+    its.vertices.emplace_back(0, 0, 0);
+    for (int r = 0; r < rows; ++r) {
+        const double lat = pi * (r + 1) / (rows + 1);
+        for (int c = 0; c < sides; ++c) {
+            const double lon = 2 * pi * c / sides;
+            const double radius = 21 * std::sin(lat) * (1 + .16 * std::sin(3*lon + 2*lat) + .05 * std::cos(13*lon - 5*lat));
+            its.vertices.emplace_back(float(radius*std::cos(lon)), float(radius*std::sin(lon)), float(32*(1-std::cos(lat))));
+        }
+    }
+    const int top = int(its.vertices.size());
+    its.vertices.emplace_back(0, 0, 64);
+    for (int c = 0; c < sides; ++c) {
+        int a = 1+c, b = 1+(c+1)%sides;
+        its.indices.emplace_back(0,b,a);
+        for (int r = 1; r < rows; ++r) {
+            its.indices.emplace_back(a,b,a+sides);
+            its.indices.emplace_back(b,b+sides,a+sides);
+            a += sides;
+            b += sides;
+        }
+        its.indices.emplace_back(a,b,top);
+    }
+    return TriangleMesh(std::move(its));
+}
+
+TEST_CASE("Ten million original faces retain deterministic visibility after navigation", "[.][PaintViewportStress]")
+{
+    const auto mesh = organic(4000, 1250);
+    REQUIRE(mesh.its.indices.size() == 10000000);
+    const AABBMesh tree(mesh);
+    std::atomic_bool cancel{false};
+    std::array<TriangleSelector::FacetMask, 3> reference;
+    for (int run = 0; run < 3; ++run) {
+        for (int pose = 0; pose < 3; ++pose) {
+            Matrix4d projection = Matrix4d::Identity();
+            projection(0,0) = pose == 2 ? 1./34 : 1./4;
+            projection(1,1) = pose == 2 ? 1./26 : 1./3;
+            projection(0,3) = pose == 1 ? -1.5 : 0.;
+            projection(2,2) = 1./40;
+            projection(2,3) = -.8;
+            const std::vector<PaintViewport::Part> parts{{mesh.its, tree, projection, {}, {}}};
+            size_t workers = 0;
+            const auto start = std::chrono::steady_clock::now();
+            auto result = PaintViewport::rasterize(parts, {1280, 960}, 256, cancel, &workers);
+            const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-start).count();
+            REQUIRE(result.size() == 1);
+            const auto &mask = result.front().editable;
+            std::cout << "viewport_stress run=" << run << " pose=" << pose << " visible=" << mask.count()
+                      << " workers=" << workers << " ms=" << ms << std::endl;
+            REQUIRE(mask.size() == mesh.its.indices.size());
+            REQUIRE(mask.any());
+            if (run == 0) reference[pose] = mask;
+            else REQUIRE(bool(mask == reference[pose]));
+            cancel.store(true);
+            REQUIRE(PaintViewport::rasterize(parts, {1280, 960}, 256, cancel).empty());
+            cancel.store(false);
+        }
+    }
+    REQUIRE(bool(reference[0] != reference[1]));
+    REQUIRE(reference[2].count() > reference[0].count());
 }
