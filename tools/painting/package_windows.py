@@ -12,7 +12,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
-SEMVER = r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
+SEMVER = r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-rc\.[1-9]\d*)?"
 LAUNCHER = ('@echo off\r\nsetlocal\r\nset "WEBVIEW2_USER_DATA_FOLDER=%~dp0data_dir\\webview2"\r\n'
             'start "" "%~dp0orca-slicer.exe" --no-single-instance --datadir "%~dp0data_dir" %*\r\n')
 
@@ -38,7 +38,18 @@ def deploy_if_configured(archive):
     script = Path(hook.stdout.strip())
     if not script.is_absolute() or not script.is_file():
         raise ValueError("Expected an absolute path for orca.rpDeployHook")
-    subprocess.run([sys.executable, "-B", script, "deploy", archive.resolve()], check=True)
+    subprocess.run([sys.executable, "-B", script, "deploy", archive.resolve()], check=True,
+                   env=dict(os.environ, ORCA_RP_SOURCE=str(REPO)))
+
+
+def runtime_file(rel):
+    """Keep offline QA settings and earlier portable launchers out of a normal build."""
+    name = rel.as_posix().casefold()
+    if name in {"resources/virtual-h2c.offline", "start support engineering.cmd",
+                "start regional painting.cmd", "release_info.txt", "sha256sums.txt",
+                "readme.md", "changelog.md"}:
+        return False
+    return rel.parts[0].casefold() != "data_dir" and rel.suffix.casefold() != ".pdb"
 
 
 def package(install, output):
@@ -81,7 +92,7 @@ def package(install, output):
         with zipfile.ZipFile(temporary, "x", zipfile.ZIP_DEFLATED, compresslevel=3) as bundle:
             for path in sorted(install.rglob("*")):
                 rel = path.relative_to(install)
-                if path.is_file() and rel.parts[0].lower() != "data_dir" and path.suffix.lower() != ".pdb":
+                if runtime_file(rel) and path.is_file():
                     bundle.write(path, name + "/" + rel.as_posix())
             if not (install / "LICENSE.txt").is_file():
                 bundle.write(REPO / "LICENSE.txt", name + "/LICENSE.txt")

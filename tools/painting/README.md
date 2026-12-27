@@ -2,6 +2,16 @@
 
 Extract the entire ZIP into a writable directory. Start **Start Regional Painting.cmd** from that directory. The launcher keeps presets, settings and WebView2 data in the adjacent **data_dir** folder. Complete the setup wizard in this copy, or open a copy of a multicolor 3MF with its project presets. Use the SHA-256 sidecar to verify your download with PowerShell's `Get-FileHash`.
 
+## Printer connections
+
+This build uses OrcaSlicer's standard printer connections. Select your printer and configure its supported host, address and credentials in this copy. Test the connection before sending a job. The portable profile starts separately from your installed copy. You can also slice and export a file without a network connection.
+
+Extract each release into a fresh folder. An old offline test folder can contain a virtual printer marker and settings that disable communication. For isolated development tests, set `ORCA_VIRTUAL_H2C=1` for the test process only and use a separate test profile.
+
+## Support Engineering
+
+Slice an editable filament project and open **Support Engineering** in **Preview** to inspect support contacts and clearance. To try a local soluble fill, choose **Add PVA / Soluble Fill**, pick a compatible material and a cavity, then choose **Keep fill** and **Build fills and reslice**. Check the filament paths, water access and drainage. Removal estimates and sliced toolpaths cannot confirm physical removal or washout.
+
 ## Paint a region
 
 1. On Prepare, select the object and open Color Painting. Choose a filament swatch. **Geometry selection** controls which original faces you can edit. **Color painting** contains the usual paint tools.

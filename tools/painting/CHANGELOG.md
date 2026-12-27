@@ -1,5 +1,10 @@
 # OrcaSlicer regional painting
 
+## 0.8.0-rc.3
+
+- Include Regional Painting and Support Engineering with normal OrcaSlicer printer connections in the Windows portable build.
+- Keep the Virtual H2C offline setting and test profiles out of the distribution. Earlier offline test installations remain separate.
+
 ## 0.7.5
 
 - Color Painting reads filament usage from the current paint revision when updating the plate after a stroke or rotation.

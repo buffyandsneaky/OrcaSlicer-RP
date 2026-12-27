@@ -25,7 +25,8 @@ def info(archive):
 
 
 def version_key(version):
-    return tuple(map(int, version.split(".")))
+    base, _, rc = version.partition("-rc.")
+    return (*map(int, base.split(".")), not rc, int(rc or 0))
 
 
 def publish(receipt, dist):
