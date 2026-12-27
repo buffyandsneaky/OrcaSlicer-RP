@@ -9,7 +9,9 @@ I’m developing two related tools in this independent [OrcaSlicer](https://gith
 | Paint a close-up or protect a finished area while you work | **Prepare → Color Painting → Regional painting** |
 | Inspect supports, flag difficult contacts or add a local soluble fill | **Slice plate → Preview → Support Engineering** |
 
-**[Download RP v0.8.0-rc.3 for Windows x64](https://github.com/buffyandsneaky/OrcaSlicer-RP/releases/tag/rp-v0.8.0-rc.3)** · [Combined source](https://github.com/buffyandsneaky/OrcaSlicer-RP/tree/preview/unified-rp-0.8.0-rc.3) · [Earlier Regional Painting preview](https://github.com/buffyandsneaky/OrcaSlicer-RP/releases/tag/rp-v0.7.5-preview)
+**[Download RP v0.8.0-rc.3 for Windows x64](https://github.com/buffyandsneaky/OrcaSlicer-RP/releases/download/rp-v0.8.0-rc.3/OrcaSlicer-RP-v0.8.0-rc.3-Win64.zip)** · [Release notes and checksum](https://github.com/buffyandsneaky/OrcaSlicer-RP/releases/tag/rp-v0.8.0-rc.3) · [Matching source](https://github.com/buffyandsneaky/OrcaSlicer-RP/tree/preview/unified-rp-0.8.0-rc.3)
+
+RP v0.8.0-rc.3 includes both tools and uses standard OrcaSlicer printer connections by default. The [earlier v0.7.5 preview](https://github.com/buffyandsneaky/OrcaSlicer-RP/releases/tag/rp-v0.7.5-preview) includes Regional Painting only.
 
 ## Regional Painting
 
@@ -64,13 +66,15 @@ In one Windows test, the exported G-code contained soluble fill on **63 layers**
 
 The removal check tests six straight directions. A support might come out with a twist, and a clear path might still be too narrow for your tools. The water-access check looks for a straight route to the outside. It can miss curved passages and cannot confirm that a cavity will drain completely. Inspect material compatibility, nozzle assignments, clearance and drainage before printing. Physical removal and dissolution remain unverified.
 
-## Trying the combined preview
+## Getting started with RP v0.8.0-rc.3
 
 Extract the whole ZIP into a **new writable folder** and run **Start Regional Painting.cmd**. The same application includes Support Engineering. The portable profile lives in the adjacent `data_dir` folder. Try a copy of your project first.
 
-Standard OrcaSlicer printer connections are available by default. Select your printer and configure its supported host in the portable profile. Test the connection before sending a job. You can also export G-code locally. This build does not change vendor account or firmware requirements. The offline Virtual H2C setup is an optional developer test mode.
+Select your printer and configure its supported host in the portable profile. Test the connection before sending a job. You can also export G-code locally. Vendor account and firmware requirements still apply.
 
-The Windows x64 RC3 application passed local simulator checks for OctoPrint uploads and error handling, plus Moonraker and PrusaLink connection checks. We did not test physical printers or vendor cloud accounts. RC3 was built from local revision `492e8851`. The public source snapshot keeps the same application source and tests with the fork’s own documentation and workflows. [Build instructions](https://www.orcaslicer.com/wiki/how_to_build)
+The Windows x64 build passed **253 native tests**. Automated desktop tests verified OctoPrint uploads and error handling with a simulator, plus connection checks with simulated Moonraker and PrusaLink hosts. Physical printers and vendor cloud accounts remain untested.
+
+The Windows title bar identifies **RP v0.8.0-rc.3** and build `492e8851`. The [public source](https://github.com/buffyandsneaky/OrcaSlicer-RP/tree/preview/unified-rp-0.8.0-rc.3) contains the same application code, resources and tests. Its Git identifier differs because the fork maintains its own documentation and workflows. [Build instructions](https://www.orcaslicer.com/wiki/how_to_build)
 
 The first stroke after a camera change can still take longer while visibility updates. Linux and macOS verification of the combined build remains open.
 
