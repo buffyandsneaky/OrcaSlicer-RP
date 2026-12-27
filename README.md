@@ -9,7 +9,9 @@ I’m developing two related tools in this independent [OrcaSlicer](https://gith
 | Paint a close-up or protect a finished area while you work | **Prepare → Color Painting → Regional painting** |
 | Inspect supports, flag difficult contacts or add a local soluble fill | **Slice plate → Preview → Support Engineering** |
 
-**[Get the combined v0.8.0-rc.2 source](https://github.com/buffyandsneaky/OrcaSlicer-RP/tree/preview/unified-rp-0.8.0-rc.2)** · The [v0.7.5 downloads](https://github.com/buffyandsneaky/OrcaSlicer-RP/releases/tag/rp-v0.7.5-preview) are the earlier Regional Painting preview. They predate Support Engineering.
+**[Download RP v0.8.0-rc.3 for Windows x64](https://github.com/buffyandsneaky/OrcaSlicer-RP/releases/download/rp-v0.8.0-rc.3/OrcaSlicer-RP-v0.8.0-rc.3-Win64.zip)** · [Release notes and checksum](https://github.com/buffyandsneaky/OrcaSlicer-RP/releases/tag/rp-v0.8.0-rc.3) · [Matching source](https://github.com/buffyandsneaky/OrcaSlicer-RP/tree/preview/unified-rp-0.8.0-rc.3)
+
+RP v0.8.0-rc.3 includes both tools and uses standard OrcaSlicer printer connections by default. The [earlier v0.7.5 preview](https://github.com/buffyandsneaky/OrcaSlicer-RP/releases/tag/rp-v0.7.5-preview) includes Regional Painting only.
 
 ## Regional Painting
 
@@ -64,13 +66,17 @@ In one Windows test, the exported G-code contained soluble fill on **63 layers**
 
 The removal check tests six straight directions. A support might come out with a twist, and a clear path might still be too narrow for your tools. The water-access check looks for a straight route to the outside. It can miss curved passages and cannot confirm that a cavity will drain completely. Inspect material compatibility, nozzle assignments, clearance and drainage before printing. Physical removal and dissolution remain unverified.
 
-## Trying the combined preview
+## Getting started with RP v0.8.0-rc.3
 
-Use a copy of an editable filament project and a separate test profile. Follow the [build instructions](https://www.orcaslicer.com/wiki/how_to_build). For the offline Windows setup, set `ORCA_VIRTUAL_H2C=1` for the application process and launch with `--no-single-instance --datadir` followed by a new, writable profile directory. This disables printer communication.
+Extract the whole ZIP into a **new writable folder** and run **Start Regional Painting.cmd**. The same application includes Support Engineering. The portable profile lives in the adjacent `data_dir` folder. Try a copy of your project first.
 
-The combined Windows x64 build passed **167 targeted native tests**. Automated desktop tests covered painting, navigation, undo and redo, saving and reopening projects, slicing and soluble-fill export. The first stroke after a camera change can still take longer while visibility updates. Linux and macOS verification of the combined build remains open.
+Select your printer and configure its supported host in the portable profile. Test the connection before sending a job. You can also export G-code locally. Vendor account and firmware requirements still apply.
 
-The Windows tests used local revision `92434517`. The [public source snapshot](https://github.com/buffyandsneaky/OrcaSlicer-RP/commit/1d3fdba5a22349e99b6f8feff2252e85d7c9c1e0) has the same application source, resources and tests. The fork maintains its own documentation and release automation.
+The Windows x64 build passed **253 native tests**. Automated desktop tests verified OctoPrint uploads and error handling with a simulator, plus connection checks with simulated Moonraker and PrusaLink hosts. Physical printers and vendor cloud accounts remain untested.
+
+The Windows title bar identifies **RP v0.8.0-rc.3** and build `492e8851`. The [public source](https://github.com/buffyandsneaky/OrcaSlicer-RP/tree/preview/unified-rp-0.8.0-rc.3) contains the same application code, resources and tests. Its Git identifier differs because the fork maintains its own documentation and workflows. [Build instructions](https://www.orcaslicer.com/wiki/how_to_build)
+
+The first stroke after a camera change can still take longer while visibility updates. Linux and macOS verification of the combined build remains open.
 
 The links and downloads under **Original OrcaSlicer project** belong to upstream OrcaSlicer.
 
