@@ -1,43 +1,78 @@
-# OrcaSlicer RP · Regional Painting
+# OrcaSlicer RP · Regional Painting and Support Engineering
 
-**Paint the detail you zoomed in on. Keep the full model intact.**
+**Paint fine details on dense models. Plan how you’ll get the supports out before you print.**
 
-This is my independent experimental fork of [OrcaSlicer](https://github.com/OrcaSlicer/OrcaSlicer). I’m developing Regional Painting to make detailed multicolor work more responsive on high-polygon models.
+I’m developing two related tools in this independent [OrcaSlicer](https://github.com/OrcaSlicer/OrcaSlicer) fork. A tiny brush stroke can leave you waiting for the slicer to catch up. And a support that looks fine on screen can be nearly impossible to remove without damaging the print.
 
-## Why I started this project
+| What you want to do | Where to start |
+| --- | --- |
+| Paint a close-up or protect a finished area while you work | **Prepare → Color Painting → Regional painting** |
+| Inspect supports, flag difficult contacts or add a local soluble fill | **Slice plate → Preview → Support Engineering** |
 
-I was painting a bust with **3,214,162 triangles and 16 filaments**. I’d zoom in, paint a tiny spot, release the mouse, then move to the next spot. Sometimes OrcaSlicer appeared to freeze. Even undoing a single mark could leave me waiting. When you’re painting hundreds of small details, those pauses break the rhythm of the work.
+**[Get the combined v0.8.0-rc.2 source](https://github.com/buffyandsneaky/OrcaSlicer-RP/tree/preview/unified-rp-0.8.0-rc.2)** · The [v0.7.5 downloads](https://github.com/buffyandsneaky/OrcaSlicer-RP/releases/tag/rp-v0.7.5-preview) are the earlier Regional Painting preview. They predate Support Engineering.
 
-In one close-up, just **57,570 faces** were visible. That’s **1.79% of the model**. The other 98.21% was outside the view or hidden behind the surface I was painting.
+## Regional Painting
 
-That led me to two questions.
+### Why I started this project
 
-> **If I’m painting only what I can see, why should a tiny brush stroke have to wait for work on the entire model? And where the work is independent, why can’t several CPU cores share it?**
+I was painting a bust with **3,214,162 triangles and 16 filaments**. I’d zoom in, paint a tiny spot, release the mouse, then move to the next spot. Sometimes OrcaSlicer appeared to freeze. Even undoing a single mark could leave me waiting.
+
+In one close-up, just **57,570 faces** were visible. That’s **1.79% of the model**.
+
+> If I’m painting only what I can see, why should a tiny brush stroke have to wait for work on the entire model? And where the work is independent, why can’t several CPU cores share it?
 
 I wanted to keep every triangle. Simplifying the mesh would mean losing the very detail I was trying to paint.
 
-## Where the delays came from
+### How it works
 
-The original brush could already find nearby faces, and parts of OrcaSlicer already used multiple CPU cores. The expensive part could happen **after the brush found its target**. Recording a small change could involve walking through model parts and scanning their original triangles to save the paint data. Preparing the display and recording undo history could add more work.
+- **Automatic** follows the visible surfaces in the 3D viewport. Zoom, pan, rotate or resize the window and the editable area follows. It stays steady during each stroke. You can start painting without drawing a rectangle.
+- **Manual** keeps your chosen faces selected as you turn the model. Lock, dim or hide the rest to protect nearby details. For example, select a strand of hair once and paint it from several angles.
 
-Some of those steps ran in sequence on the same thread that handles the mouse and updates the window. While that thread was busy, the next stroke had to wait. Adding CPU cores alone couldn’t fix that.
+Your brush determines the shape of the mark. The region determines where the brush can make changes. The full model still goes to the slicer.
 
-## My approach
+OrcaSlicer already used multiple CPU cores for some operations. The delays I investigated could happen after the brush found its target, while saving paint data, updating the display or recording undo history. RP reuses unchanged data, updates affected geometry and shares independent visibility checks across CPU cores. Strokes commit in order, each with its own undo step.
 
-1. **Use the view as the working area.** In Automatic mode, zoom in and paint the visible surfaces. The region stays steady during a stroke and updates after you pan, rotate or zoom. There’s no rectangle to draw.
-2. **Let the painter choose a fixed area when needed.** In Manual mode, select the faces you want to work on. They stay selected as you turn the model. Lock, dim or hide the rest to protect nearby details.
-3. **Reuse work that hasn’t changed.** Keep existing paint data where possible and refresh affected sections of the display. A small edit should require a small amount of work.
-4. **Share independent work across CPU cores.** Workers can check visibility in parallel. Paint changes still commit in order, so a later stroke can’t overtake an earlier one and each stroke keeps its own undo step.
+## Support Engineering
 
-The region controls **where you can paint**. It doesn’t cut away geometry, lower the model’s resolution or remove hidden parts from the slice. Your brush still determines the shape of the mark.
+### Why I wanted to build it
 
-## Project status
+A model can print perfectly and still leave you with a problem. **How do you get the supports out without breaking the part you just printed?**
 
-RP v0.7.5 is an experimental preview. Regional Painting starts off. In an RP build, open **Color Painting → Regional painting**, then choose **Automatic** or **Manual selection**. Use a copy of your project and inspect the sliced preview.
+On detailed, organic models, a PLA support can grow into a deep recess, branch out behind a narrow opening or wrap around a delicate feature. A PETG interface can help the support separate from the model. But even if that contact releases cleanly, the support itself may still be trapped inside. There may be no room to get a tool in, break the branches apart or pull them back through the opening.
 
-Testing has covered Windows x64 and Linux x86-64 under Ubuntu 24.04 on WSL2. Refreshing visibility after camera movement can still take time, and some WSL2 strokes and rotations still lag. Native Linux hardware and macOS remain unverified. The developer materials cover macOS build preparation.
+I wanted to see those trouble spots **before I committed to the print**. I also wanted to keep using conventional supports wherever they work well and have another option for the few places where they don’t.
 
-This fork is independent of the official project. The upstream links and downloads below belong to OrcaSlicer. RP preview packages will be listed separately under [this fork’s Releases](https://github.com/buffyandsneaky/OrcaSlicer-RP/releases) when available.
+That’s why I added local soluble fills. If the whole support would be trapped, making just the contact layer soluble can still leave a piece of PLA stuck inside. I wanted to be able to fill that difficult space with a soluble material such as PVA, while leaving the surrounding model, color painting and support settings intact.
+
+That raises one more question. **If I can’t get a tool in there, can water get in and the dissolved material get back out?** That’s why checking access to the cavity is part of the design.
+
+### Inspect the supports
+
+Open **Support Engineering** after slicing. The workspace examines the generated support paths and flags thin contacts, tight clearances and groups with no obvious straight path out. You can focus on a suggestion, step through layers or cut a temporary section through the model to see inside.
+
+Hide conventional and soluble supports independently, or isolate the main structure, connecting layers and contact interface. These visibility controls leave the print unchanged.
+
+### Choose a local correction
+
+- **Change where supports grow.** Paint an enforcer or blocker on the model, then reslice to see how the slicer routes the supports.
+- **Use soluble material in a difficult gap.** Keep conventional supports elsewhere. Choose **Add PVA / Soluble Fill**, select a compatible filament and click inside the opening. Extend the fill with more clicks or hold **Shift** and drag to trim it.
+- **Check the result.** Choose **Keep fill**, then **Build fills and reslice**. In **Preview → Filament**, inspect the actual paths layer by layer. The removable fill has its own walls and infill. Your support body and interface settings stay in place.
+
+In one Windows test, the exported G-code contained soluble fill on **63 layers** using filament 5, while the support interface stayed on filament 4. That’s the practical benefit of local control. You can change what goes into one cavity without changing every support contact on the plate.
+
+### What still needs your judgment
+
+The removal check tests six straight directions. A support might come out with a twist, and a clear path might still be too narrow for your tools. The water-access check looks for a straight route to the outside. It can miss curved passages and cannot confirm that a cavity will drain completely. Inspect material compatibility, nozzle assignments, clearance and drainage before printing. Physical removal and dissolution remain unverified.
+
+## Trying the combined preview
+
+Use a copy of an editable filament project and a separate test profile. Follow the [build instructions](https://www.orcaslicer.com/wiki/how_to_build). For the offline Windows setup, set `ORCA_VIRTUAL_H2C=1` for the application process and launch with `--no-single-instance --datadir` followed by a new, writable profile directory. This disables printer communication.
+
+The combined Windows x64 build passed **167 targeted native tests**. Automated desktop tests covered painting, navigation, undo and redo, saving and reopening projects, slicing and soluble-fill export. The first stroke after a camera change can still take longer while visibility updates. Linux and macOS verification of the combined build remains open.
+
+The Windows tests used local revision `92434517`. The [public source snapshot](https://github.com/buffyandsneaky/OrcaSlicer-RP/commit/1d3fdba5a22349e99b6f8feff2252e85d7c9c1e0) has the same application source, resources and tests. The fork maintains its own documentation and release automation.
+
+The links and downloads under **Original OrcaSlicer project** belong to upstream OrcaSlicer.
 
 Development, testing and documentation were AI-assisted. OrcaSlicer’s AGPL-3.0 license, copyright notices and third-party acknowledgments are preserved.
 
