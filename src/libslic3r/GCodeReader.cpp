@@ -348,7 +348,7 @@ bool GCodeReader::parse_file(const std::string &file, callback_t callback, std::
     const size_t     text_size  = piece_size * std::clamp(tbb::this_task_arena::max_concurrency(), 1, 32);
     std::string      rest;
     size_t           text_pos = 0;
-    const auto read_text = [&in, &rest, &text_pos, text_size, piece_size](FileText &out) {
+    const auto read_text = [&in, &rest, &text_pos, text_size](FileText &out) {
         out.text.swap(rest);
         rest.clear();
         out.pieces.clear();
