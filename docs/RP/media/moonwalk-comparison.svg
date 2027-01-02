@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="505" viewBox="0 0 1120 505" role="img" aria-labelledby="heading detail">
+<title id="heading">Moonwalk · OrcaSlicer-RP and stock</title>
+<desc id="detail">Time in seconds for slicing through G-code output, then peak working set in MiB. Lower values are better. Each chart starts at zero.</desc>
+<rect width="1120" height="505" rx="14" fill="#f4f7fa"/>
+<g font-family="Segoe UI,Arial,sans-serif">
+<text x="30" y="42" font-size="31" font-weight="700" fill="#172e43" text-anchor="start">Moonwalk</text>
+<text x="30" y="72" font-size="20" font-weight="500" fill="#445a70" text-anchor="start">Slice and export  /  Windows x64</text>
+<rect x="639" y="34" width="18.00" height="18" rx="4" fill="#546782"/>
+<text x="666" y="51" font-size="21" font-weight="700" fill="#546782" text-anchor="start">Stock  2.5.3</text>
+<rect x="874" y="34" width="18.00" height="18" rx="4" fill="#007b68"/>
+<text x="901" y="51" font-size="21" font-weight="700" fill="#007b68" text-anchor="start">RP  6d2285c3</text>
+<rect x="30" y="96" width="1060.00" height="1" rx="0" fill="#c6d2df"/>
+<text x="30" y="138" font-size="20" font-weight="600" fill="#172e43" text-anchor="start">CPU cores</text>
+<text x="174" y="138" font-size="23" font-weight="700" fill="#172e43" text-anchor="start">Elapsed time</text>
+<text x="498" y="138" font-size="18" font-weight="600" fill="#485f71" text-anchor="start">Time saved</text>
+<text x="660" y="138" font-size="23" font-weight="700" fill="#172e43" text-anchor="start">Peak working set</text>
+<text x="1075" y="138" font-size="18" font-weight="600" fill="#485f71" text-anchor="end">Change</text>
+<text x="64" y="201" font-size="28" font-weight="700" fill="#172e43" text-anchor="middle">4</text>
+<rect x="174" y="164" width="210.00" height="21" rx="3" fill="#546782"/>
+<text x="393.0" y="182" font-size="19" font-weight="650" fill="#546782" text-anchor="start">86.00 s</text>
+<rect x="174" y="195" width="184.36" height="21" rx="3" fill="#007b68"/>
+<text x="367.3604651162791" y="213" font-size="19" font-weight="650" fill="#007b68" text-anchor="start">75.50 s</text>
+<text x="550" y="198" font-size="23" font-weight="700" fill="#007b68" text-anchor="middle">12.2%</text>
+<rect x="660" y="164" width="173.02" height="21" rx="3" fill="#546782"/>
+<text x="842.0200712204597" y="182" font-size="19" font-weight="650" fill="#546782" text-anchor="start">2659 MiB</text>
+<rect x="660" y="195" width="183.04" height="21" rx="3" fill="#007b68"/>
+<text x="852.0407898996439" y="213" font-size="19" font-weight="650" fill="#007b68" text-anchor="start">2813 MiB</text>
+<text x="1075" y="198" font-size="22" font-weight="700" fill="#a3440b" text-anchor="end">+5.8%</text>
+<rect x="30" y="236" width="1060.00" height="1" rx="0" fill="#d6dfe8"/>
+<text x="64" y="297" font-size="28" font-weight="700" fill="#172e43" text-anchor="middle">16</text>
+<rect x="174" y="260" width="113.03" height="21" rx="3" fill="#546782"/>
+<text x="296.03372093023256" y="278" font-size="19" font-weight="650" fill="#546782" text-anchor="start">46.29 s</text>
+<rect x="174" y="291" width="95.55" height="21" rx="3" fill="#007b68"/>
+<text x="278.55" y="309" font-size="19" font-weight="650" fill="#007b68" text-anchor="start">39.13 s</text>
+<text x="550" y="294" font-size="23" font-weight="700" fill="#007b68" text-anchor="middle">15.5%</text>
+<rect x="660" y="260" width="184.73" height="21" rx="3" fill="#546782"/>
+<text x="853.7325995467788" y="278" font-size="19" font-weight="650" fill="#546782" text-anchor="start">2839 MiB</text>
+<rect x="660" y="291" width="191.11" height="21" rx="3" fill="#007b68"/>
+<text x="860.1094205244416" y="309" font-size="19" font-weight="650" fill="#007b68" text-anchor="start">2937 MiB</text>
+<text x="1075" y="294" font-size="22" font-weight="700" fill="#a3440b" text-anchor="end">+3.5%</text>
+<rect x="30" y="332" width="1060.00" height="1" rx="0" fill="#d6dfe8"/>
+<text x="64" y="393" font-size="28" font-weight="700" fill="#172e43" text-anchor="middle">32</text>
+<rect x="174" y="356" width="106.39" height="21" rx="3" fill="#546782"/>
+<text x="289.3918604651163" y="374" font-size="19" font-weight="650" fill="#546782" text-anchor="start">43.57 s</text>
+<rect x="174" y="387" width="96.45" height="21" rx="3" fill="#007b68"/>
+<text x="279.45348837209303" y="405" font-size="19" font-weight="650" fill="#007b68" text-anchor="start">39.50 s</text>
+<text x="550" y="390" font-size="23" font-weight="700" fill="#007b68" text-anchor="middle">9.4%</text>
+<rect x="660" y="356" width="192.09" height="21" rx="3" fill="#546782"/>
+<text x="861.0854645516348" y="374" font-size="19" font-weight="650" fill="#546782" text-anchor="start">2952 MiB</text>
+<rect x="660" y="387" width="201.00" height="21" rx="3" fill="#007b68"/>
+<text x="870.0" y="405" font-size="19" font-weight="650" fill="#007b68" text-anchor="start">3089 MiB</text>
+<text x="1075" y="390" font-size="22" font-weight="700" fill="#a3440b" text-anchor="end">+4.6%</text>
+<rect x="30" y="428" width="1060.00" height="1" rx="0" fill="#d6dfe8"/>
+<text x="30" y="471" font-size="21" font-weight="500" fill="#445a70" text-anchor="start">Shorter bars are better. Each pair is one recorded run per build on the same workstation.</text>
+</g>
+</svg>

@@ -12,7 +12,7 @@
 
 ### Before printing
 
-Some small workloads were slower and earlier Moonwalk runs used more memory than stock. U1 tool-change checks cover generated commands only. Back up original projects. New support volumes, grouping choices and corrected planner behavior can change G-code and estimated material use. Respect all reach, collision, compatibility and water warnings. Check the actual sliced plate before sharing or using it. A failed explicit CLI export may leave a previous successful file in place. Never print a diagnostic .unvalidated file.
+The historical slowdown on the small PaintedControl job predates improvements to preset caching and lookup. A later RP-only test showed a shorter time. A [matched comparison with stock](ENGINEERING.md#reading-the-results) remains open for this release. Earlier Moonwalk runs used more memory than stock. U1 tool-change checks cover generated commands only. Back up original projects. New support volumes, grouping choices and corrected planner behavior can change G-code and estimated material use. Respect all reach, collision, compatibility and water warnings. Check the actual sliced plate before sharing or using it. A failed explicit CLI export may leave a previous successful file in place. Never print a diagnostic .unvalidated file.
 
 > [!IMPORTANT]
 > **Printing on Bambu printers**  

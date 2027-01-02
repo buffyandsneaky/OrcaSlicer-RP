@@ -39,6 +39,8 @@ Changing the interface leaves your chosen base in place. A soluble interface hel
 
 ![Cross sections of Circle, Sphere, Triangle and Fill to surface. Yellow means added soluble material.](media/brushes.svg)
 
+[See how to brace Moonwalk’s fingers with the Sphere brush](SUPPORT-ENGINEERING.md#brace-a-delicate-feature)
+
 | Goal | Choose | Do this |
 | --- | --- | --- |
 | Support a tight gap | **Add PVA / Soluble Fill** | Click between two walls. Click farther along the gap to extend the fill. If no gap is found, adjust your view or try a surface brush. |

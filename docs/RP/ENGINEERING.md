@@ -12,6 +12,8 @@ The speed question depends on the operation. Reading a dense mesh, saving a mult
 
 All paired columns read **stock → RP**.
 
+> **Historical small-project result.** The PaintedControl row and charts compare stock 2.5.3 with RP `6d2285c3`. This was before RP bundled the vendor preset caches (`ba80acf8`) and began reusing validated preset indexes (`971d9b7d`). The current release, `b6b31a52`, has no matched stock timing for this workload.
+
 | Workload | Cores | Elapsed s | Time saved | Peak working set MiB | WS saved | Peak private MiB | Mean cores |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | H2C10M import | 4 | 38.45 → 11.50 | +70.1% | 2850 → 1160 | +59.3% | 3243 → 1223 | 1.01 → 1.73 |
@@ -31,8 +33,8 @@ In the comparison table, H2C10M measures import. Joker includes load and save. P
 ### OrcaSlicer-RP findings
 
 - Moonwalk took 75.50 s on 4 cores, 39.13 s on 16 and 39.50 s on 32. Going from 4 to 16 yielded a 1.93× speedup. Doubling again was slightly slower. The installed stock program did not expose equivalent internal export-stage timings. Its four-core write tail was 10.22 s versus 8.54 s RP. This polling interval is not the whole export.
-- **The small job was slower** in the stock comparison. In an earlier isolated GUI trial, an enabled window with project loading and notices took 14.91 s stock versus 26.16 s RP. Packaging the generated vendor caches brought that RP figure to 9.49 s in a later check. The first matched close took 4.41 s stock versus 4.20 s RP. These are observations from individual launches.
-- A subsequent **RP versus RP** check of indexed preset lookup on PaintedControl lowered reads from 126,906,010 to 29,336,071 bytes and elapsed time from 2.72 to 1.83 s. The 31,917 commands matched. Peak private commit rose from 312 to 314 MiB. This does not establish a new stock comparison.
+- **Before the cache improvements**, the four-core median for PaintedControl was 2.00 s in stock and 3.34 s in RP. In an earlier isolated GUI trial, an enabled window with project loading and notices took 14.91 s stock versus 26.16 s RP. Packaging the generated vendor caches brought that RP figure to 9.49 s in a later check. The first matched close took 4.41 s stock versus 4.20 s RP. These are observations from individual launches.
+- A separate four-core test compared **two RP builds**, one run each. With indexed preset lookup on PaintedControl, reads fell from 126,906,010 to 29,336,071 bytes and elapsed time from 2.72 to 1.83 s. The 31,917 commands matched. Peak private commit rose from 312 to 314 MiB. Compare the times within each test. The 1.83 s observation and the 2.00 s stock median came from different tests.
 - **Moonwalk used more memory** than stock in the earlier comparison. A later four-core RP check reduced peak private commit from 3,250 to 2,906 MiB (10.6%) and peak working set from 2,833 to 2,398 MiB. The 3,682,126 executable commands matched. Allocation tracing was active on the baseline. The elapsed change from 76.35 to 74.03 s is secondary evidence.
 
 An earlier four-core Joker replay of 32 clicks and short strokes recorded 23.4 ms median and 42.0 ms p95 from press to first buffer swap. All 64 checked history steps restored the expected marks. Median Undo and Redo request times were 14.2 and 12.1 ms, excluding visual confirmation. These are RP-only results.
