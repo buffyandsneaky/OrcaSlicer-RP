@@ -18,7 +18,7 @@ The project owner reported that ordinary painting on **Moonwalk, 1,064,812 trian
 
 ![Example soluble brush cross sections](docs/RP/media/brushes.svg)
 
-**Release b6b31a52** · **Available downloads** · Windows x64 · Linux x86-64. See [native build status](https://github.com/buffyandsneaky/OrcaSlicer-RP/actions/workflows/rp-desktop.yml). Only files in the [release assets](https://github.com/buffyandsneaky/OrcaSlicer-RP/releases/tag/rp-preview-b6b31a52) are available. The Windows tag identifies the original Windows source. Keep your original projects. Check the printer, plate, toolpaths and filament assignments in Preview. Physical printing, dissolution and finished surface quality remain to be qualified.
+**Release b6b31a52** · **Available downloads** · Windows x64 · Linux x86-64 · macOS Intel x86-64. See [native build status](https://github.com/buffyandsneaky/OrcaSlicer-RP/actions/workflows/rp-desktop.yml). Only files in the [release assets](https://github.com/buffyandsneaky/OrcaSlicer-RP/releases/tag/rp-preview-b6b31a52) are available. The Windows tag identifies the original Windows source. Keep your original projects. Check the printer, plate, toolpaths and filament assignments in Preview. Physical printing, dissolution and finished surface quality remain to be qualified.
 
 > [!IMPORTANT]
 > **Printing on Bambu printers**  

@@ -8,7 +8,7 @@
 
 ## Choose the right download
 
-**Available downloads** · Windows x64 · Linux x86-64. See [native build status](https://github.com/buffyandsneaky/OrcaSlicer-RP/actions/workflows/rp-desktop.yml). Only files in the [release assets](https://github.com/buffyandsneaky/OrcaSlicer-RP/releases/tag/rp-preview-b6b31a52) are available. The Windows tag identifies the original Windows source.
+**Available downloads** · Windows x64 · Linux x86-64 · macOS Intel x86-64. See [native build status](https://github.com/buffyandsneaky/OrcaSlicer-RP/actions/workflows/rp-desktop.yml). Only files in the [release assets](https://github.com/buffyandsneaky/OrcaSlicer-RP/releases/tag/rp-preview-b6b31a52) are available. The Windows tag identifies the original Windows source.
 
 Download the file for your system from **Assets**. GitHub's automatic source archives contain source code. Keep your existing installation and back up your profiles and original projects before testing. Compare the downloaded file's SHA-256 with its checksum on the release. A checksum checks file identity. It does not identify a trusted publisher.
 
@@ -60,3 +60,6 @@ For non-Bambu printers use the format, transfer path and validation supported by
 
 **Linux x86-64** · [Download](https://github.com/buffyandsneaky/OrcaSlicer-RP/releases/download/rp-preview-b6b31a52/OrcaSlicer-RP-b6b31a52-Linux-x86_64.AppImage) · [Source](https://github.com/buffyandsneaky/OrcaSlicer-RP/tree/b53c3e1992b970a0d03464cdb655d390d3f38e61) · [Build log](https://github.com/buffyandsneaky/OrcaSlicer-RP/actions/runs/53239813202)  
 The [Ubuntu 24.04 import check](https://github.com/buffyandsneaky/OrcaSlicer-RP/actions/runs/53258638752) verified the AppImage and public kit hashes, imported Arch.stl with 44 facets and 5,616 mm³ volume and exited successfully under a virtual display. Native desktop graphics and printer operation are unverified. The same AppImage also passed the import check under Windows Subsystem for Linux.
+
+**macOS Intel x86-64** · [Download](https://github.com/buffyandsneaky/OrcaSlicer-RP/releases/download/rp-preview-b6b31a52/OrcaSlicer-RP-b6b31a52-macOS-x86_64.zip) · [Source](https://github.com/buffyandsneaky/OrcaSlicer-RP/tree/97228707be5a96d29575b8396710d67604f370ae) · [Build log](https://github.com/buffyandsneaky/OrcaSlicer-RP/actions/runs/53253356488)  
+The [clean Intel Mac runner](https://github.com/buffyandsneaky/OrcaSlicer-RP/actions/runs/53262363676) verified the ZIP, extracted it, checked the ad hoc signature, imported the 44-facet arch and exited successfully. This check ran the enclosed executable directly. Interactive editing, Finder launch, Gatekeeper acceptance after a browser download and Apple silicon operation are unverified.
