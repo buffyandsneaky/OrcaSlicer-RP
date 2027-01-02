@@ -8,7 +8,7 @@
 
 ## Choose the right download
 
-Windows x64 is packaged and desktop-tested. Linux x86-64 and macOS arm64 are [build targets](https://github.com/buffyandsneaky/OrcaSlicer-RP/actions/runs/53233111702). No Linux or Mac download is claimed until an asset is listed.
+**Available downloads** · Windows x64 · Linux x86-64. See [native build status](https://github.com/buffyandsneaky/OrcaSlicer-RP/actions/workflows/rp-desktop.yml). Only files in the [release assets](https://github.com/buffyandsneaky/OrcaSlicer-RP/releases/tag/rp-preview-b6b31a52) are available. The Windows tag identifies the original Windows source.
 
 Download the file for your system from **Assets**. GitHub's automatic source archives contain source code. Keep your existing installation and back up your profiles and original projects before testing. Compare the downloaded file's SHA-256 with its checksum on the release. A checksum checks file identity. It does not identify a trusted publisher.
 
@@ -28,9 +28,9 @@ Extract the entire ZIP into a new writable folder. Run `Start Regional Painting.
 
 For a published AppImage, use a compatible 64-bit Linux desktop with working graphics and AppImage support. Make the downloaded file executable with `chmod +x ./FILE.AppImage` and run `./FILE.AppImage` as your normal user. If FUSE is unavailable, use your distribution's documented AppImage setup. A build on Ubuntu 24.04 does not establish compatibility with all distributions.
 
-### macOS on Apple silicon
+### macOS
 
-For a published macOS ZIP, expand it in Finder, keep the application bundle intact and choose a location that will not replace your official installation. This build targets arm64. No Intel Mac package is claimed. An ad hoc signature does not confer Apple Developer ID, notarization or Bambu authorization. Gatekeeper may refuse to open the application. Respect local security policy. If blocked, use a reviewed source build or a trusted distribution. Do not disable system protections.
+For a published macOS ZIP, expand it in Finder, keep the application bundle intact and choose a location that will not replace your official installation. Choose the ZIP matching your processor. **x86_64** identifies an Intel build. **arm64** identifies an Apple silicon build. Check availability above. The absence of a matching asset means a native download is unavailable for that processor. An ad hoc signature does not confer Apple Developer ID, notarization or Bambu authorization. Gatekeeper may refuse to open the application. Respect local security policy. If blocked, use a reviewed source build or a trusted distribution. Do not disable system protections.
 
 ## Printing with Bambu printers
 
@@ -53,3 +53,10 @@ Use the media and filesystem specified for your printer. Some models use microSD
 [Bambu Lab on authorization and LAN mode](https://blog.bambulab.com/updates-and-third-party-integration-with-bambu-connect/) · [H2D manual, network and USB example](https://csm.bblcdn.com/hub/4668d0ca43994ff3bff4b37f1a65c2e7.pdf#page=100) · [Bambu Studio export implementation](https://github.com/bambulab/BambuStudio/blob/9d78c04efd9d0bb9354c1b7ee547a291c5d9f50e/src/slic3r/GUI/MainFrame.cpp)
 
 For non-Bambu printers use the format, transfer path and validation supported by that printer and your selected profile.
+
+## Platform checks
+
+**Windows x64** · The packaged executables and resources match the local desktop-tested application. Use the install instructions for the launchers.
+
+**Linux x86-64** · [Download](https://github.com/buffyandsneaky/OrcaSlicer-RP/releases/download/rp-preview-b6b31a52/OrcaSlicer-RP-b6b31a52-Linux-x86_64.AppImage) · [Source](https://github.com/buffyandsneaky/OrcaSlicer-RP/tree/b53c3e1992b970a0d03464cdb655d390d3f38e61) · [Build log](https://github.com/buffyandsneaky/OrcaSlicer-RP/actions/runs/53239813202)  
+Ubuntu 24.04 hosted build. On Ubuntu 24.04 under WSL the exact AppImage imported Arch.stl with 44 facets and 5,616 mm³ volume. No native Linux graphics or hardware qualification is implied.

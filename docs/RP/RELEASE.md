@@ -2,7 +2,7 @@
 
 [Download and checksums](https://github.com/buffyandsneaky/OrcaSlicer-RP/releases/tag/rp-preview-b6b31a52) · [Installation](INSTALL.md) · [Guide](GUIDE.md) · [Source](https://github.com/buffyandsneaky/OrcaSlicer-RP/tree/rp-preview-b6b31a52)
 
-Windows x64 is packaged and desktop-tested. Linux x86-64 and macOS arm64 are [build targets](https://github.com/buffyandsneaky/OrcaSlicer-RP/actions/runs/53233111702). No Linux or Mac download is claimed until an asset is listed.
+**Available downloads** · Windows x64 · Linux x86-64. See [native build status](https://github.com/buffyandsneaky/OrcaSlicer-RP/actions/workflows/rp-desktop.yml). Only files in the [release assets](https://github.com/buffyandsneaky/OrcaSlicer-RP/releases/tag/rp-preview-b6b31a52) are available. The Windows tag identifies the original Windows source.
 
 ### What to try first
 
@@ -21,3 +21,10 @@ Some small workloads were slower and earlier Moonwalk runs used more memory than
 [Testing files](https://github.com/buffyandsneaky/OrcaSlicer-RP/releases/download/rp-preview-b6b31a52/RP-Testing-files.zip) · [Change history](CHANGELOG.md) · [Reproduce the checks](TESTING.md)
 
 Thanks to OrcaSlicer maintainers and the wider Slic3r family. This is an independent evaluation release. No endorsement or completed physical print qualification is implied.
+
+## Platform checks
+
+**Windows x64** · The packaged executables and resources match the local desktop-tested application. Use the install instructions for the launchers.
+
+**Linux x86-64** · [Download](https://github.com/buffyandsneaky/OrcaSlicer-RP/releases/download/rp-preview-b6b31a52/OrcaSlicer-RP-b6b31a52-Linux-x86_64.AppImage) · [Source](https://github.com/buffyandsneaky/OrcaSlicer-RP/tree/b53c3e1992b970a0d03464cdb655d390d3f38e61) · [Build log](https://github.com/buffyandsneaky/OrcaSlicer-RP/actions/runs/53239813202)  
+Ubuntu 24.04 hosted build. On Ubuntu 24.04 under WSL the exact AppImage imported Arch.stl with 44 facets and 5,616 mm³ volume. No native Linux graphics or hardware qualification is implied.
