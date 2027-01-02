@@ -1,0 +1,54 @@
+name: Check packaged Mac import
+on:
+  workflow_dispatch:
+    inputs:
+      run:
+        description: Desktop build run ID
+        default: '53253356488'
+        required: true
+      sha:
+        description: Expected Mac ZIP SHA-256
+        default: 'c1587e2de88944f6935df535ecf84f1adfae8ebe4a6f33e3386775eb7e6d96fa'
+        required: true
+permissions:
+  contents: read
+  actions: read
+jobs:
+  check:
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: OrcaSlicer-RP-b6b31a52-macOS
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.run }}
+      - name: Check application and test mesh
+        env:
+          EXPECTED: ${{ inputs.sha }}
+        run: |
+          [[ "$EXPECTED" =~ ^[0-9a-f]{64}$ ]]
+          echo "$EXPECTED  OrcaSlicer-RP-b6b31a52-macOS-x86_64.zip" | shasum -a 256 -c
+          curl -fL 'https://github.com/buffyandsneaky/OrcaSlicer-RP/releases/download/rp-preview-b6b31a52/RP-Testing-files.zip' -o kit.zip
+          echo '47cb03b504b83539b8db7b45915393175ccb519c2e9d8e5ebdfe2e613cdcfe53  kit.zip' | shasum -a 256 -c
+          unzip -p kit.zip '*Arch.stl' > Arch.stl
+          echo '4b7a46d4d48d746a41839fef61bca12551f2569641983adc6ade8f2c38af655a  Arch.stl' | shasum -a 256 -c
+      - name: Verify the extracted application
+        run: |
+          ditto -x -k OrcaSlicer-RP-b6b31a52-macOS-x86_64.zip .
+          bundle=$(find . -maxdepth 1 -name '*.app' -print -quit)
+          test -n "$bundle"
+          codesign --verify --deep --strict "$bundle"
+          program=$(plutil -extract CFBundleExecutable raw "$bundle/Contents/Info.plist")
+          tool="$bundle/Contents/MacOS/$program"
+          file "$tool"
+          otool -L "$tool"
+          echo "PROGRAM=$tool" >> "$GITHUB_ENV"
+      - name: Import arch and verify process exit
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -c 'import subprocess, os; subprocess.run([os.environ["PROGRAM"], "--info", os.path.abspath("Arch.stl")], check=True, timeout=150)' | tee result
+          grep -Eq '^number_of_facets = 44$' result
+          grep -Eq '^volume = 5616([.]0+)?$' result
+          grep -Eq '^manifold = yes$' result
