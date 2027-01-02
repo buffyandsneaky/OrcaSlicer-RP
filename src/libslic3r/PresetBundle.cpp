@@ -637,7 +637,12 @@ static std::string vendor_revision(const fs::path &file)
     const std::string stamp = cache ? VendorCacheFile::header_stamp(file.string()) : "json";
     if (stamp.empty())
         return {};
-    return stamp + std::to_string(time.time_since_epoch().count()) + "/" + std::to_string(size);
+    // libc++ file clocks may use 128-bit ticks. Preserve subsecond changes
+    // without narrowing the entire timestamp to a 64-bit tick count.
+    const auto elapsed = time.time_since_epoch();
+    const auto whole   = std::chrono::duration_cast<std::chrono::seconds>(elapsed);
+    const auto ticks   = static_cast<long long>((elapsed - whole).count());
+    return stamp + std::to_string(whole.count()) + "/" + std::to_string(ticks) + "/" + std::to_string(size);
 }
 
 std::string PresetBundle::find_preset_vendor(const std::string &preset_name, Preset::Type type)
