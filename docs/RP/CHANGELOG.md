@@ -18,3 +18,7 @@ Engineering IDs refer to the development history. The public snapshot is a conso
 Layer order on later sequential objects can depend on the filament already loaded. Support overhangs no longer depend on time limits. Infill sampling, hotend choices and safe Z transitions may alter commands. An experimental change that contradicted the expected grouping rule was reverted at 6d2285c3.
 
 Both applications preserve validation and keep unaccepted explicit CLI output separate from an existing valid destination. [Evidence and exceptions](ENGINEERING.md).
+
+## Native desktop builds
+
+The Windows tag stays fixed. The Linux and macOS build line removes a redundant C++ capture in the G-code reader, uses C++17 references for existing painted faces and vertices, and makes the Support Engineering window flag precedence explicit. The same state is read and moved in the same order. See the [portability changes](https://github.com/buffyandsneaky/OrcaSlicer-RP/compare/rp-preview-b6b31a52...4d6ccf974ef93f59756ec942422e64ead9327bc1). Platform availability and verification are listed on the release.
