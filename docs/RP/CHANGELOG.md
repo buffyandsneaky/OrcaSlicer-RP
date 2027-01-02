@@ -22,3 +22,5 @@ Both applications preserve validation and keep unaccepted explicit CLI output se
 ## Native desktop builds
 
 The Windows tag stays fixed. The Linux and macOS build line removes a redundant C++ capture in the G-code reader, uses C++17 references for existing painted faces and vertices, and makes the Support Engineering window flag precedence explicit. The same state is read and moved in the same order. See the [portability changes](https://github.com/buffyandsneaky/OrcaSlicer-RP/compare/rp-preview-b6b31a52...4d6ccf974ef93f59756ec942422e64ead9327bc1). Platform availability and verification are listed on the release.
+
+On platforms where file clocks use wide timestamps, the [vendor revision key](https://github.com/buffyandsneaky/OrcaSlicer-RP/commit/97228707be5a96d29575b8396710d67604f370ae) now stores whole seconds separately from fractional ticks. This preserves the distinction between edits within a second without narrowing the entire timestamp. The change was required by the macOS compiler.

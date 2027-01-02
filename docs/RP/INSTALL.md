@@ -59,4 +59,4 @@ For non-Bambu printers use the format, transfer path and validation supported by
 **Windows x64** · The packaged executables and resources match the local desktop-tested application. Use the install instructions for the launchers.
 
 **Linux x86-64** · [Download](https://github.com/buffyandsneaky/OrcaSlicer-RP/releases/download/rp-preview-b6b31a52/OrcaSlicer-RP-b6b31a52-Linux-x86_64.AppImage) · [Source](https://github.com/buffyandsneaky/OrcaSlicer-RP/tree/b53c3e1992b970a0d03464cdb655d390d3f38e61) · [Build log](https://github.com/buffyandsneaky/OrcaSlicer-RP/actions/runs/53239813202)  
-Ubuntu 24.04 hosted build. On Ubuntu 24.04 under WSL the exact AppImage imported Arch.stl with 44 facets and 5,616 mm³ volume. No native Linux graphics or hardware qualification is implied.
+The [Ubuntu 24.04 import check](https://github.com/buffyandsneaky/OrcaSlicer-RP/actions/runs/53258638752) verified the AppImage and public kit hashes, imported Arch.stl with 44 facets and 5,616 mm³ volume and exited successfully under a virtual display. Native desktop graphics and printer operation are unverified. The same AppImage also passed the import check under Windows Subsystem for Linux.
