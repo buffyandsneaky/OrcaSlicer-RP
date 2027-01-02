@@ -10,6 +10,7 @@ on:
         options:
           - both
           - macos-15
+          - macos-15-intel
           - macos-26
           - ubuntu-24.04
         default: both
@@ -20,10 +21,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON((inputs.target == 'macos-26' && '["macos-26"]') || (inputs.target == 'macos-15' && '["macos-15"]') || (inputs.target == 'ubuntu-24.04' && '["ubuntu-24.04"]') || '["ubuntu-24.04","macos-15"]') }}
+        os: ${{ fromJSON((inputs.target == 'macos-15-intel' && '["macos-15-intel"]') || (inputs.target == 'macos-26' && '["macos-26"]') || (inputs.target == 'macos-15' && '["macos-15"]') || (inputs.target == 'ubuntu-24.04' && '["ubuntu-24.04"]') || '["ubuntu-24.04","macos-15"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 345
     env:
+      MAC_ARCH: ${{ matrix.os == 'macos-15-intel' && 'x86_64' || 'arm64' }}
       CMAKE_BUILD_PARALLEL_LEVEL: 3
       CMAKE_POLICY_VERSION_MINIMUM: '3.5'
       APPIMAGE_EXTRACT_AND_RUN: '1'
@@ -54,7 +56,7 @@ jobs:
         run: ./build_linux.sh -drlL
       - name: Compile macOS dependencies
         if: runner.os == 'macOS' && steps.libraries.outputs.cache-hit != 'true'
-        run: ./build_release_macos.sh -dx -j 3 -a arm64 -t 10.15
+        run: ./build_release_macos.sh -dx -j 3 -a "$MAC_ARCH" -t 10.15
       - name: Save dependency prefix before compiling the application
         if: steps.libraries.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -72,18 +74,18 @@ jobs:
           chmod +x dist/*.AppImage
           file dist/*.AppImage
           sha256sum dist/*.AppImage
-      - name: Build macOS Apple silicon application
+      - name: Build macOS application
         if: runner.os == 'macOS'
         run: |
-          ./build_release_macos.sh -sx -j 3 -a arm64 -t 10.15
-          bundle="build/arm64/OrcaSlicer/OrcaSlicer.app"
+          ./build_release_macos.sh -sx -j 3 -a "$MAC_ARCH" -t 10.15
+          bundle="build/$MAC_ARCH/OrcaSlicer/OrcaSlicer.app"
           test -s "$bundle/Contents/Info.plist"
           plutil -lint "$bundle/Contents/Info.plist"
           file "$bundle"/Contents/MacOS/*
           codesign --force --deep --sign - "$bundle"
           codesign --verify --deep --strict "$bundle"
           mkdir -p dist
-          ditto -c -k --keepParent "$bundle" dist/OrcaSlicer-RP-b6b31a52-macOS-arm64.zip
+          ditto -c -k --keepParent "$bundle" dist/OrcaSlicer-RP-b6b31a52-macOS-"$MAC_ARCH".zip
           shasum -a 256 dist/*.zip
       - name: Retain packages for validation
         uses: actions/upload-artifact@v4
