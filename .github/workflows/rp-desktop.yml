@@ -41,6 +41,9 @@ jobs:
       - name: macOS build environment
         if: runner.os == 'macOS'
         run: |
+          echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+          echo "CC=/usr/bin/clang" >> "$GITHUB_ENV"
+          echo "CXX=/usr/bin/clang++" >> "$GITHUB_ENV"
           brew install automake texinfo libtool pkgconf yasm nasm ninja
           python3 -m venv "$RUNNER_TEMP/tools"
           "$RUNNER_TEMP/tools/bin/pip" install cmake==3.31.6
@@ -56,7 +59,11 @@ jobs:
         run: ./build_linux.sh -drlL
       - name: Compile macOS dependencies
         if: runner.os == 'macOS' && steps.libraries.outputs.cache-hit != 'true'
-        run: ./build_release_macos.sh -dx -j 3 -a "$MAC_ARCH" -t 10.15
+        run: |
+          if ! ./build_release_macos.sh -dx -j 3 -a "$MAC_ARCH" -t 10.15; then
+            find deps/build -path '*/dep_GMP/config.log' -exec grep -n -E 'error:|ld:|clang:|fatal error' {} \; || true
+            exit 1
+          fi
       - name: Save dependency prefix before compiling the application
         if: steps.libraries.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
