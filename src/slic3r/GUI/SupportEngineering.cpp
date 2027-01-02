@@ -4163,7 +4163,7 @@ void Session::render(int w,int h) {
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered,ImVec4(.05f,.53f,.49f,1));
     ImGui::PushStyleColor(ImGuiCol_FrameBg,ImVec4(.19f,.29f,.36f,1));
     ImGui::PushStyleColor(ImGuiCol_Header,ImVec4(.12f,.35f,.37f,1));
-    ImGui::Begin("##SupportEngineering",nullptr,ImGuiWindowFlags_NoDecoration & ~ImGuiWindowFlags_NoScrollbar |
+    ImGui::Begin("##SupportEngineering",nullptr,(ImGuiWindowFlags_NoDecoration & ~ImGuiWindowFlags_NoScrollbar) |
         ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
     controls();
     ImGui::End();
