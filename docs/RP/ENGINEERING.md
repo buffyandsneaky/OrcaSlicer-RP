@@ -26,7 +26,7 @@ All paired columns read **stock → RP**.
 
 Tested sequentially on Windows x64, with local NVMe inputs, temporary files and outputs. The tester pinned one logical processor per selected physical core, ran at below-normal priority and serialized the jobs under a shared lock. The four-core setting simulates a smaller CPU allocation on a workstation. It does not simulate the cache, memory or cooling of a typical laptop. No NAS wake time was counted.
 
-H2C10M measures import. Joker includes load and save. PaintedControl and Moonwalk include slicing to output. The first trial at 4 and 32 cores used stock first and 16 cores used RP first. Each cell represents one pair except PaintedControl, the median of three pairs. Windows file caching and notices can affect elapsed time. Small differences are weak evidence. The chart uses the recorded savings from unrounded measurements. Rows in the CSV also give peak private memory, CPU seconds and effective cores (CPU time divided by wall time). Working set measures resident pages. Private commit can include nonresident pages. Neither alone establishes a leak.
+In the comparison table, H2C10M measures import. Joker includes load and save. PaintedControl and Moonwalk include slicing to output. The first trial at 4 and 32 cores used stock first and 16 cores used RP first. Each cell represents one pair except PaintedControl, the median of three pairs. Windows file caching and notices can affect elapsed time. Small differences are weak evidence. The chart uses the recorded savings from unrounded measurements. Rows in the CSV also give peak private memory, CPU seconds and effective cores (CPU time divided by wall time). Working set measures resident pages. Private commit can include nonresident pages. Neither alone establishes a leak.
 
 ### OrcaSlicer-RP findings
 
@@ -57,7 +57,27 @@ Regional Painting began when users wanted to touch up fine features without deci
 
 The full painter benefits from shared work on drawing and restoring colors. Regional selection is an additional way to limit edits. Previous paint is indexed in the complete filament table, even when the selectable palette omits a soluble slot. The reservation is resolved from the project material binding, with cached lookup. Source, destination, number keys and neighbor-based gap fill are checked separately. No extra whole-mesh pass is required for the new palette rule.
 
-**User observation.** The owner described painting the 1,064,812-triangle Moonwalk figure as exceptionally smooth with Regional Painting off. This is useful qualitative evidence. No matched stock frame-time or Undo latency series was collected. Earlier and latest packaged checks covered navigation and Undo. In the latest regional view, 375,887 faces were eligible. That count depends on the camera and is not a speedup ratio.
+**User observation.** The owner described painting the 1,064,812-triangle Moonwalk figure as exceptionally smooth with Regional Painting off. This is useful qualitative evidence. No matched stock Moonwalk frame-time or Undo latency series was collected. Earlier and latest packaged checks covered navigation and Undo. In the latest regional view, 375,887 faces were eligible. That count depends on the camera and is not a speedup ratio.
+
+### Earlier painting measurements
+
+The Windows Joker trial measured the upstream quiet run and RP 0.6.0. The table gives the medians recorded by the automation. It checked the held color against committed paint and verified that Undo restored the reference area. There were only **two upstream samples and ten RP samples**. The timing log does not identify an exact upstream revision. Treat this as early evidence of a specific delay, with no general speedup ratio implied.
+
+| Action | Upstream (ms) | RP 0.6.0 (ms) |
+| --- | ---: | ---: |
+| Held capture including automation and readback | 9,036.39 | 197.66 |
+| Release | 18,993.40 | 22.77 |
+| Undo | 23,581.49 | 17.05 |
+
+The held capture is an upper bound. On the instrumented RP path the application took 15.30 ms median from input to buffer swap. No equivalent upstream swap trace was available. Leaving the painter could still trigger substantial plate work.
+
+In a second RP experiment the renderer kept the previous revision on screen while a selection moved. The first geometry preparation touched 785 pages. A translation refreshed 62 pages, including 49.88 ms preparing geometry and 15.08 ms submitting uploads. For the same path of 16 interpolated motions, reusing connected components reduced visible-only Smart Fill time from 21,900.79 to 682.90 ms. The Circle comparison increased from 377.01 to 386.35 ms. These are early RP development comparisons including the automation reply.
+
+### Preview lifecycle
+
+Repeated project replacement exposed a separate Windows resource leak. RC5 created hidden preset flyouts while measuring a nested list. The count of USER objects grew from 2,135 to 3,738 in 40 changes. Restricting child list creation to the root in [DropDown.cpp](https://github.com/buffyandsneaky/OrcaSlicer-RP/blob/rp-preview-b6b31a52/src/slic3r/GUI/Widgets/DropDown.cpp) at `a670de26` left 2,160 after 80 changes in a follow-up. Real grouped preset selection was also exercised.
+
+In an RC6 stress run, matched small-project cycles 2 and 80 showed live default heap rising from 274.18 to 298.00 MiB. It was already 297.63 MiB at cycle 72. Private commit rose from 837.44 to 1,026.80 MiB and dedicated graphics usage from 179.24 to 207.37 MiB. After four large Moonwalk and small-project pairs the last small project still held about 2,749 MiB private after 15 idle seconds. Heap retention explains some of this behavior. Driver pools and other private allocations remain only partially accounted for.
 
 ### Support Engineering and removability
 
