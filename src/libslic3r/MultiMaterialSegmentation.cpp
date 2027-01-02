@@ -1260,7 +1260,8 @@ static inline std::vector<std::vector<ExPolygons>> segmentation_top_and_bottom_l
                     selector.deserialize(extract_facets_info(*mv).facets_annotation.get_data(), false);
                     faces.vertices = selector.get_facets_strict(num_facets_states, faces.per_state);
                 }
-                auto &[faces_per_state, vertices] = faces;
+                auto &faces_per_state = faces.per_state;
+                const auto &vertices = faces.vertices;
                 std::vector<size_t> painted_states;
                 size_t              most_faces = 0;
                 for (size_t extruder_idx = 0; extruder_idx < num_facets_states; ++extruder_idx)
