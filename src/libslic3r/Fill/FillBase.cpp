@@ -34,6 +34,7 @@
 #include "libslic3r/BoundingBox.hpp"
 #include "FillConcentric.hpp"
 #include "FillSpiralInset.hpp"
+#include "FillWave.hpp"
 #include "FillHoneycomb.hpp"
 #include "Fill3DHoneycomb.hpp"
 #include "FillGyroid.hpp"
@@ -68,13 +69,16 @@ Fill* Fill::new_from_type(const InfillPattern type)
     case ipConcentric:          return new FillConcentric();
     case ipContourConcentric:   return new FillContourConcentric();
     case ipSpiralInset:    return new FillSpiralInset();
+    case ipWave:
+    case ipWaveZigZag:          return new FillWave();
     case ipHoneycomb:           return new FillHoneycomb();
     case ipLateralHoneycomb:         return new FillLateralHoneycomb();
     case ip3DHoneycomb:         return new Fill3DHoneycomb();
     case ipGyroid:              return new FillGyroid();
     case ipTpmsD:               return new FillTpmsD();//from creality print
     case ipTpmsFK:              return new FillTpmsFK();
-    case ipRectilinear:         return new FillRectilinear();
+    case ipRectilinear:
+    case ipOneWayRectilinear:   return new FillRectilinear();
     case ipAlignedRectilinear:  return new FillAlignedRectilinear();
     case ipCrossHatch:          return new FillCrossHatch();
     case ipMonotonic:           return new FillMonotonic();
@@ -345,6 +349,11 @@ void Fill::_create_gap_fill(const Surface* surface, const FillParams& params, Ex
 
     //Orca: just to be safe, check against null pointer for the print object config and if NULL return.
     if (this->print_object_config == nullptr) return;
+
+    // Sparse extrusion cannot produce gap paths. Skip computing covered
+    // polygons, difference and union for a result that would be discarded.
+    if (params.density < 1 || this->no_overlap_expolygons.empty())
+        return;
 
     // Orca: Enable gap fill as per the user preference. Return early if gap fill is to not be applied.
     if ((this->print_object_config->gap_fill_target.value == gftNowhere) ||

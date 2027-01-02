@@ -9,7 +9,11 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#ifdef _MSC_VER
+#include <boost/regex.hpp>
+#else
 #include <regex>
+#endif
 #include <set>
 #include <string>
 #include <utility>
@@ -25,7 +29,11 @@ struct AutoAnswerRule
 {
     std::string pattern; // ECMAScript regex, case-insensitive (rule_matches())
     std::string button;  // yes|no|ok|cancel|close|apply|<button label>|<numeric id>
-    std::regex  compiled;
+#ifdef _MSC_VER
+    boost::regex compiled;
+#else
+    std::regex compiled;
+#endif
     int         uses = 0; // how often it answered a dialog
     // An absolute UTF-8 path a matching file or folder picker returns as if a person had chosen it. A rule with
     // a path answers pickers only, and only as they open (ModalTracker::Enter()).

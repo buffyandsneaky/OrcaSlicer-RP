@@ -15,8 +15,10 @@
 #include "libslic3r/TriangleMesh.hpp"
 #include "libslic3r/TriangleSelector.hpp"
 #include "tbb/parallel_for.h"
+#include "tbb/parallel_invoke.h"
 #include "tbb/blocked_range.h"
 #include "tbb/parallel_reduce.h"
+#include "tbb/task_arena.h"
 #include <atomic>
 #include <Eigen/Geometry>
 #include <boost/log/trivial.hpp>
@@ -2138,7 +2140,7 @@ void SeamPlacer::align_seam_points(const PrintObject *po, const SeamPlacerImpl::
   //align the seam points - start with the best, and check if they are aligned, if yes, skip, else start alignment
   // Keeping the vectors outside, so with a bit of luck they will not get reallocated after couple of for loop iterations.
   std::vector<std::pair<size_t, size_t>> seam_string;
-  std::vector<std::pair<size_t, size_t>> alternative_seam_string;
+  std::vector<std::vector<std::pair<size_t, size_t>>> alternatives;
   std::vector<Vec2f> observations;
   std::vector<float> observation_points;
   std::vector<float> weights;
@@ -2155,18 +2157,28 @@ void SeamPlacer::align_seam_points(const PrintObject *po, const SeamPlacerImpl::
       continue;
     } else {
       seam_string = this->find_seam_string(po, { layer_idx, seam_index }, comparator, contour_resolver.get());
-      size_t step_size = 1 + seam_string.size() / 20;
-      for (size_t alternative_start = 0; alternative_start < seam_string.size(); alternative_start += step_size) {
+      // The strings from the alternative starts only read the state, so as many as there are threads are searched at once.
+      // Taking a longer one changes the starts after it, which are then searched again, as they were one after the other.
+      const size_t step_size = 1 + seam_string.size() / 20;
+      const size_t batch     = seam_string.size() < 20 ? 1 : size_t(std::max(1, tbb::this_task_arena::max_concurrency()));
+      for (size_t alternative_start = 0; alternative_start < seam_string.size();) {
         throw_if_canceled();
-        size_t start_layer_idx = seam_string[alternative_start].first;
-        size_t seam_idx =
-            layers[start_layer_idx].points[seam_string[alternative_start].second].perimeter.seam_index;
-        alternative_seam_string = this->find_seam_string(po,
-                                                         std::pair<size_t, size_t>(start_layer_idx, seam_idx), comparator,
-                                                         contour_resolver.get());
-        if (alternative_seam_string.size() > seam_string.size()) {
-          seam_string = std::move(alternative_seam_string);
-        }
+        const size_t count = std::min(batch, (seam_string.size() - alternative_start - 1) / step_size + 1);
+        alternatives.resize(count);
+        auto search = [&](size_t i) {
+          const auto [start_layer_idx, point_idx] = seam_string[alternative_start + i * step_size];
+          const size_t seam_idx = layers[start_layer_idx].points[point_idx].perimeter.seam_index;
+          alternatives[i] = this->find_seam_string(po, { start_layer_idx, seam_idx }, comparator, contour_resolver.get());
+        };
+        if (count == 1)
+          search(0);
+        else
+          tbb::parallel_for(size_t(0), count, search);
+        const auto longer = std::find_if(alternatives.begin(), alternatives.end(),
+                                         [&seam_string](const auto &alternative) { return alternative.size() > seam_string.size(); });
+        alternative_start += step_size * std::min<size_t>(longer - alternatives.begin() + 1, count);
+        if (longer != alternatives.end())
+          seam_string = std::move(*longer);
       }
       if (seam_string.size() < seam_align_minimum_string_seams) {
         //string NOT long enough to be worth aligning, skip
@@ -2359,16 +2371,21 @@ void SeamPlacer::init(const Print &print, std::function<void(void)> throw_if_can
       }
 
       throw_if_canceled_func();
+      const auto gather_candidates = [&] {
+        BOOST_LOG_TRIVIAL(debug)
+            << "SeamPlacer: gather_seam_candidates: start";
+        gather_seam_candidates(po, global_model_info, &precise_seam_warnings);
+        BOOST_LOG_TRIVIAL(debug)
+            << "SeamPlacer: gather_seam_candidates: end";
+      };
       if (configured_seam_preference == spAligned || configured_seam_preference == spNearest || configured_seam_preference == spAlignedBack) {
-        compute_global_occlusion(global_model_info, po, throw_if_canceled_func, configured_seam_preference);
-      }
-      throw_if_canceled_func();
-
-      BOOST_LOG_TRIVIAL(debug)
-          << "SeamPlacer: gather_seam_candidates: start";
-      gather_seam_candidates(po, global_model_info, &precise_seam_warnings);
-      BOOST_LOG_TRIVIAL(debug)
-          << "SeamPlacer: gather_seam_candidates: end";
+        // The occlusion only writes the mesh samples, which the candidates do not read. The candidates fill the
+        // other cores while the mesh is decimated on one.
+        tbb::parallel_invoke(
+            [&] { compute_global_occlusion(global_model_info, po, throw_if_canceled_func, configured_seam_preference); },
+            gather_candidates);
+      } else
+        gather_candidates();
       throw_if_canceled_func();
       if (configured_seam_preference == spAligned || configured_seam_preference == spNearest || configured_seam_preference == spAlignedBack) {
         BOOST_LOG_TRIVIAL(debug)

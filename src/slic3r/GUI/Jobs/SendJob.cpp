@@ -1,3 +1,4 @@
+#include "libslic3r/VirtualPrinter.hpp"
 #include "SendJob.hpp"
 #include <nlohmann/json.hpp>
 #include "bambu_networking.hpp"
@@ -118,6 +119,7 @@ inline std::string get_transform_string(int bytes)
 
 void SendJob::process(Ctl &ctl)
 {
+    if (virtual_printer()) throw std::runtime_error("Virtual H2C is offline");
     PrintParams params;
     std::string msg;
     int curr_percent = 10;

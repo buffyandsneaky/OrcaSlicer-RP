@@ -6,8 +6,10 @@
 #include <boost/nowide/fstream.hpp>
 #include <boost/nowide/cstdio.hpp>
 #include <boost/format.hpp>
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cctype>
 #include <cstdlib>
@@ -22,6 +24,10 @@
 
 #include <Shiny/Shiny.h>
 #include <fast_float/fast_float.h>
+#include <tbb/parallel_for.h>
+#include <tbb/task_arena.h>
+#include <tbb/task_group.h>
+#include <functional>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -51,16 +57,13 @@ void GCodeReader::apply_config(const DynamicPrintConfig &config)
     m_config                   = std::move(applied);
 }
 
-const char* GCodeReader::parse_line_internal(const char *ptr, const char *end, GCodeLine &gline, std::pair<const char*, const char*> &command)
+const char* GCodeReader::decode_line(const char *ptr, const char *end, uint32_t &mask, double *axis_values, std::pair<const char*, const char*> &command)
 {
-    PROFILE_FUNC();
-
     assert(is_decimal_separator_point());
     
     // command and args
     const char *c = ptr;
     {
-        PROFILE_BLOCK(command_and_args);
         // Skip the whitespaces.
         command.first = skip_whitespaces(c);
         // Skip the command.
@@ -96,8 +99,8 @@ const char* GCodeReader::parse_line_internal(const char *ptr, const char *end, G
                 if (pend != c && is_end_of_word(*pend)) {
                     // The axis value has been parsed correctly.
                     if (axis != UNKNOWN_AXIS)
-	                    gline.m_axis[int(axis)] = v;
-                    gline.m_mask |= 1 << int(axis);
+	                    axis_values[int(axis)] = v;
+                    mask |= 1 << int(axis);
                     c = pend;
                 } else
                     // Skip the rest of the word.
@@ -107,12 +110,29 @@ const char* GCodeReader::parse_line_internal(const char *ptr, const char *end, G
                 c = skip_word(c);
         }
     }
-    
-    if (gline.has(E) && m_use_relative_e_distances)
-        m_position[E] = 0;
 
     // Skip the rest of the line.
     for (; ! is_end_of_line(*c); ++ c);
+    return c;
+}
+
+const char* GCodeReader::skip_line_end(const char *c)
+{
+    if (*c == '\r')
+        ++ c;
+    if (*c == '\n')
+        ++ c;
+    return c;
+}
+
+const char* GCodeReader::parse_line_internal(const char *ptr, const char *end, GCodeLine &gline, std::pair<const char*, const char*> &command)
+{
+    PROFILE_FUNC();
+
+    const char *c = decode_line(ptr, end, gline.m_mask, gline.m_axis, command);
+
+    if (gline.has(E) && m_use_relative_e_distances)
+        m_position[E] = 0;
 
     // Copy the raw string including the comment, without the trailing newlines.
     if (c > ptr) {
@@ -120,40 +140,92 @@ const char* GCodeReader::parse_line_internal(const char *ptr, const char *end, G
         gline.m_raw.assign(ptr, c);
     }
 
-    // Skip the trailing newlines.
-	if (*c == '\r')
-		++ c;
-	if (*c == '\n')
-		++ c;
-
     if (m_verbose)
         std::cout << gline.m_raw << std::endl;
 
-    return c;
+    return skip_line_end(c);
 }
 
-void GCodeReader::update_coordinates(GCodeLine &gline, std::pair<const char*, const char*> &command)
+void GCodeReader::decode_buffer(const std::string &buffer, DecodedLines &lines)
+{
+    lines.clear();
+    const char *const begin = buffer.c_str();
+    const char *const end   = begin + buffer.size();
+    for (const char *ptr = begin; *ptr != 0;) {
+        DecodedLine line;
+        line.begin = size_t(ptr - begin);
+        std::pair<const char*, const char*> command;
+        const char *line_end = decode_line(ptr, end, line.mask, line.axis, command);
+        line.length = uint32_t(line_end - ptr);
+        line.motion = motion(command);
+        lines.push_back(line);
+        ptr = skip_line_end(line_end);
+    }
+}
+
+void GCodeReader::decode_file_lines(const std::string &text, size_t begin, size_t end, size_t file_pos, DecodedLines &lines, std::vector<size_t> &ends)
+{
+    const char *const data = text.c_str();
+    for (const char *c = data + begin; c != data + end;) {
+        const char *line_end = c;
+        while (line_end != data + end && *line_end != '\r' && *line_end != '\n')
+            ++ line_end;
+        // Skip the line number.
+        const char *ptr = skip_whitespaces(c);
+        if (std::toupper(static_cast<unsigned char>(*ptr)) == 'N')
+            ptr = skip_word(ptr);
+        ptr = skip_whitespaces(ptr);
+        DecodedLine line;
+        line.begin = size_t(ptr - data);
+        std::pair<const char*, const char*> command;
+        line.length = uint32_t(decode_line(ptr, line_end, line.mask, line.axis, command) - ptr);
+        line.motion = motion(command);
+        lines.push_back(line);
+        c = line_end;
+        if (c != data + end && *c == '\r')
+            ++ c;
+        if (c != data + end && *c == '\n') {
+            ++ c;
+            ends.push_back(file_pos + (c - data));
+        }
+    }
+}
+
+GCodeReader::Motion GCodeReader::motion(const std::pair<const char*, const char*> &command)
+{
+    if (*command.first != 'G')
+        return Motion::None;
+    const int cmd_len = int(command.second - command.first);
+    //BBS: add support of G2 and G3
+    if (cmd_len == 2)
+        return command.first[1] >= '0' && command.first[1] <= '3' ? Motion::Move : Motion::None;
+    if (cmd_len == 3 && command.first[1] == '9')
+        switch (command.first[2]) {
+        case '0': return Motion::Absolute;
+        case '1': return Motion::Relative;
+        case '2': return Motion::SetPosition;
+        default:  break;
+        }
+    return Motion::None;
+}
+
+void GCodeReader::update_coordinates(const GCodeLine &gline, Motion motion)
 {
     PROFILE_FUNC();
-    if (*command.first == 'G') {
-        int cmd_len = int(command.second - command.first);
-        if (cmd_len == 3 && command.first[1] == '9' && (command.first[2] == '0' || command.first[2] == '1')) {
-            m_relative_xyz = command.first[2] == '1';
-            return;
-        }
-        const bool set_position = cmd_len == 3 && command.first[1] == '9' && command.first[2] == '2';
-        //BBS: add support of G2 and G3
-        if ((cmd_len == 2 && (command.first[1] == '0' || command.first[1] == '1' || command.first[1] == '2' || command.first[1] == '3')) ||
-            set_position) {
-            for (size_t i = 0; i < NUM_AXES; ++ i)
-                if (gline.has(Axis(i))) {
-                    // G92 sets the position even in relative mode.
-                    if (m_relative_xyz && ! set_position && i <= size_t(Z))
-                        m_position[i] += gline.value(Axis(i));
-                    else
-                        m_position[i] = gline.value(Axis(i));
-                }
-        }
+    switch (motion) {
+    case Motion::None:     return;
+    case Motion::Absolute: m_relative_xyz = false; return;
+    case Motion::Relative: m_relative_xyz = true; return;
+    case Motion::Move:
+    case Motion::SetPosition:
+        for (size_t i = 0; i < NUM_AXES; ++ i)
+            if (gline.has(Axis(i))) {
+                // G92 sets the position even in relative mode.
+                if (m_relative_xyz && motion == Motion::Move && i <= size_t(Z))
+                    m_position[i] += gline.value(Axis(i));
+                else
+                    m_position[i] = gline.value(Axis(i));
+            }
     }
 }
 
@@ -244,14 +316,97 @@ bool GCodeReader::parse_file(const std::string &file, callback_t callback)
     return ret;
 }
 
+namespace {
+
+// Complete lines of a file with their decoded form.
+struct FileText
+{
+    struct Piece {
+        GCodeReader::DecodedLines lines;
+        std::vector<size_t>       ends;
+    };
+    std::string        text;
+    std::vector<Piece> pieces;
+    bool               valid{ true };
+};
+
+} // namespace
+
 bool GCodeReader::parse_file(const std::string &file, callback_t callback, std::vector<size_t> &lines_ends)
 {
     lines_ends.clear();
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(":  before parse_file %1%") % file.c_str();
-    auto ret = this->parse_file_internal(file, callback, [&lines_ends](size_t file_pos){ lines_ends.emplace_back(file_pos); });
+
+    FilePtr in{ boost::nowide::fopen(file.c_str(), "rb") };
+    if (in.f == nullptr) {
+        BOOST_LOG_TRIVIAL(error) << "GCodeReader: failed to open " << file;
+        return false;
+    }
+
+    // While this thread calls back with the lines of one text, the next one is read and decoded by the others.
+    constexpr size_t piece_size = 256 * 1024;
+    const size_t     text_size  = piece_size * std::clamp(tbb::this_task_arena::max_concurrency(), 1, 32);
+    std::string      rest;
+    size_t           text_pos = 0;
+    const auto read_text = [&in, &rest, &text_pos, text_size, piece_size](FileText &out) {
+        out.text.swap(rest);
+        rest.clear();
+        out.pieces.clear();
+        size_t complete = 0;
+        for (bool eof = false; complete == 0 && ! eof;) {
+            const size_t old_size = out.text.size();
+            out.text.resize(old_size + text_size);
+            const size_t count = ::fread(out.text.data() + old_size, 1, text_size, in.f);
+            if (::ferror(in.f)) {
+                out.text.clear();
+                out.valid = false;
+                return;
+            }
+            out.text.resize(old_size + count);
+            eof = count == 0;
+            if (eof)
+                complete = out.text.size();
+            else if (const size_t last = out.text.find_last_of('\n'); last != std::string::npos && last >= old_size)
+                complete = last + 1;
+        }
+        rest.assign(out.text, complete, std::string::npos);
+        out.text.resize(complete);
+
+        std::vector<size_t> starts{ 0 };
+        while (starts.back() < complete) {
+            const size_t next = out.text.find('\n', std::min(complete, starts.back() + piece_size));
+            starts.push_back(next == std::string::npos ? complete : next + 1);
+        }
+        out.pieces.resize(starts.size() - 1);
+        tbb::parallel_for(size_t(0), out.pieces.size(), [&out, &starts, text_pos](size_t i) {
+            decode_file_lines(out.text, starts[i], starts[i + 1], text_pos, out.pieces[i].lines, out.pieces[i].ends);
+        });
+        text_pos += complete;
+    };
+
+    FileText current, next;
+    read_text(current);
+    m_parsing = true;
+    tbb::task_group group;
+    while (current.valid && ! current.text.empty() && m_parsing) {
+        group.run([&read_text, &next] { read_text(next); });
+        try {
+            for (FileText::Piece &piece : current.pieces) {
+                lines_ends.insert(lines_ends.end(), piece.ends.begin(), piece.ends.end());
+                this->parse_buffer(current.text, piece.lines, std::ref(callback));
+                if (! m_parsing)
+                    break;
+            }
+        } catch (...) {
+            group.wait();
+            throw;
+        }
+        group.wait();
+        std::swap(current, next);
+    }
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(":  finished parse_file %1%") % file.c_str();
 
-    return ret;
+    return current.valid;
 }
 
 bool GCodeReader::parse_file_raw(const std::string &filename, raw_line_callback_t line_callback)

@@ -1,4 +1,12 @@
 #include "OG_CustomCtrl.hpp"
+#include "BitmapCache.hpp"
+#include <wx/display.h>
+#include <wx/setup.h>
+#include <wx/window.h>
+#include <wx/popupwin.h>
+#include <wx/statbmp.h>
+#include <wx/timer.h>
+#include <wx/weakref.h>
 #include "OptionsGroup.hpp"
 #include "OptionStateRegistry.hpp"
 #include "MarkdownTip.hpp"
@@ -374,6 +382,152 @@ void OG_CustomCtrl::OnPaint(wxPaintEvent&)
     }
 }
 
+namespace {
+struct SupportHint {
+    std::string diagram;
+    wxString text;
+};
+
+// Match untranslated setting keys. The same six drawings cover the different
+// tree generators without relying on translated labels or a web runtime.
+SupportHint support_hint(const std::string &key)
+{
+    if (key=="tree_support_branch_angle_organic")
+        return {"angle",_L("Organic and Tree Default. A larger maximum lean from vertical lets branches reach sideways and merge sooner. Smaller angles keep them upright and may need more trunks. Zero means vertical, even with a higher preferred angle.")};
+    if (key=="tree_support_branch_angle")
+        return {"angle",_L("Slim, Strong and Hybrid trees. Increasing lean from vertical helps branches reach around an obstacle. Reducing lean improves overlap but can require extra trunks. Node height, wall count and line width also limit movement.")};
+    if (key=="tree_support_angle_slow")
+        return {"angle",_L("Organic and Tree Default. A larger preferred angle favors faster sideways merging. A smaller angle favors upright branches. The effective angle stays just below the maximum branch angle, or zero when the maximum is zero.")};
+    if (key=="tree_support_branch_diameter_organic")
+        return {"diameter",_L("Organic and Tree Default. Wider branches resist flexing but take more space and material. Narrower branches fit tighter gaps. Use at least the tip diameter and twice the smaller of the support and interface extrusion widths.")};
+    if (key=="tree_support_branch_diameter")
+        return {"diameter",_L("Slim, Strong and Hybrid trees. Increase diameter for stiffer branches. Reduce it to fit narrow spaces at the cost of strength. Radius limits, top interfaces and merging can make the actual width differ.")};
+    if (key=="tree_support_branch_diameter_angle")
+        return {"diameter",_L("Organic trees. A larger taper thickens the trunk faster toward the bed and can close an exit. A smaller value saves space. Zero removes this taper, though merges and the base can still widen. Other trees also use the saved angle for growth.")};
+    if (key=="tree_support_tip_diameter")
+        return {"diameter",_L("Organic and Tree Default. A wider tip supports more area but can be harder to remove. A smaller tip is more fragile. Stay between the smaller support or interface extrusion width and the branch diameter. A tip can carry an interface.")};
+    if (key=="tree_support_branch_distance")
+        return {"density",_L("Slim, Strong and Hybrid trees. Larger spacing spreads possible contacts apart and increases spans. Smaller spacing can add tips. The starting grid step is at least half the maximum bridge length. Branches may merge later.")};
+    if (key=="tree_support_branch_distance_organic")
+        return {"density",_L("Organic and Tree Default. Increasing row spacing under an overhang generally gives fewer tips and longer spans. Decreasing it adds potential contacts. Roof interfaces use their own spacing. Final trunk spacing varies.")};
+    if (key=="tree_support_top_rate")
+        return {"density",_L("Organic and Tree Default. Raising density brings samples closer along each row. Lowering it reduces contact marks but can leave gaps. Tip size, line width and interface roofs also affect coverage. Branch distance controls row spacing.")};
+    if (key=="support_top_z_distance")
+        return {"z",_L("Normal and Tree. A larger gap below the overhang helps release but allows sag. A smaller gap gives better backing and can bond. Zero requests contact. Synchronized layers can round the gap. Some trees enforce a minimum for positive gaps.")};
+    if (key=="support_bottom_z_distance")
+        return {"z",_L("Normal and Tree. Above a model shelf, more vertical clearance helps release but weakens the footing. Less improves grip. With bottom interface layers enabled, zero top Z forces zero bottom Z even when this field is positive. Synchronized layers can round gaps.")};
+    if (key=="support_object_xy_distance")
+        return {"xy",_L("Normal and Tree, viewed from above. More side clearance helps avoid scars but leaves edges unsupported. Less fits closer and can fuse to the wall. Organic support can use tighter clearance under overhangs and applies minimums at zero top Z.")};
+    if (key=="support_object_first_layer_gap")
+        return {"xy",_L("Normal and Tree, first layer viewed from above. A larger horizontal gap separates the support foot from the model but can narrow the foot. A smaller gap risks joining the edges. Expansion and trimming also shape the foot. Bed height and brim gap are separate.")};
+    if (key=="support_interface_spacing")
+        return {"interface",_L("Normal and Tree, below an overhang. More space between lines saves material but gives less backing. Less space adds coverage and time. Zero requests solid coverage. Support ironing forces solid top and raft interfaces when present.")};
+    if (key=="support_bottom_interface_spacing")
+        return {"interface",_L("Normal and Tree, above a model shelf. Wider gaps reduce material and grip. Closer lines give denser footing and take longer. Zero requests solid coverage. Bottom layers must be enabled. Top ironing leaves this spacing independent.")};
+    if (key=="support_interface_top_layers")
+        return {"interface",_L("Normal and Tree. More dense layers below the overhang improve backing and use more material. Fewer give thinner backing. Zero removes the top stack. Some layers can use base material for the transition.")};
+    if (key=="support_interface_bottom_layers")
+        return {"interface",_L("Normal and Tree. More dense layers above a shelf spread the load but cost time and material. Fewer give a thinner footing. Zero disables this stack. Same as top (-1) follows the top count. Transition layers may use base material.")};
+    return {};
+}
+
+#if wxUSE_POPUPWIN
+class SupportPopup final : public wxPopupWindow {
+    wxTimer timer;
+    wxWeakRef<wxWindow> source;
+    wxRect area;
+    wxString caption;
+    wxStaticBitmap *drawing;
+    wxStaticText *heading, *description;
+    BitmapCache cache;
+    int width=0;
+    bool dark=false;
+
+    void display(wxTimerEvent &)
+    {
+        const auto pointer=wxGetMousePosition();
+        if (!source || !source->IsShownOnScreen() || !area.Contains(pointer) ||
+            wxGetMouseState().LeftIsDown() || wxWindow::GetCapture() || !wxGetApp().IsActive()) {
+            dismiss();
+            return;
+        }
+        if (!IsShown()) {
+            const int monitor=wxDisplay::GetFromPoint(pointer);
+            if (monitor==wxNOT_FOUND) { dismiss(); return; }
+            const wxRect screen=wxDisplay(monitor).GetClientArea();
+            const wxSize size=GetSize();
+            int x=area.GetRight()+FromDIP(14);
+            if (x+size.x>screen.GetRight()) x=area.GetLeft()-size.x-FromDIP(14);
+            const int y=std::max(screen.y,std::min(pointer.y-FromDIP(22),screen.GetBottom()-size.y));
+            const wxPoint pos(std::max(x,screen.x),y);
+            if (wxRect(pos,size).Contains(pointer)) { dismiss(); return; }
+            Move(pos);
+            Show();
+        }
+        timer.StartOnce(150);
+    }
+public:
+    explicit SupportPopup(wxWindow *parent) : wxPopupWindow(parent,wxBORDER_SIMPLE),timer(this)
+    {
+        Bind(wxEVT_TIMER,&SupportPopup::display,this);
+        auto *column=new wxBoxSizer(wxVERTICAL);
+        heading=new wxStaticText(this,wxID_ANY,"",wxDefaultPosition,wxDefaultSize,wxST_NO_AUTORESIZE);
+        drawing=new wxStaticBitmap(this,wxID_ANY,wxNullBitmap);
+        description=new wxStaticText(this,wxID_ANY,"",wxDefaultPosition,wxDefaultSize,wxST_NO_AUTORESIZE);
+        const int gap=FromDIP(10);
+        column->Add(heading,0,wxALL,gap);
+        column->Add(drawing,0,wxLEFT|wxRIGHT,gap);
+        column->Add(description,0,wxALL,gap);
+        SetSizerAndFit(column);
+    }
+    void dismiss()
+    {
+        timer.Stop();
+        Hide();
+        source=nullptr;
+    }
+    bool offer(wxWindow *from, wxRect bounds, const wxString &title, const SupportHint &hint, const wxString &reason)
+    {
+        bounds.SetPosition(from->ClientToScreen(bounds.GetPosition()));
+        const int pixels=from->FromDIP(336);
+        const bool night=wxGetApp().dark_mode();
+        if (source.get()==from && area==bounds && title==caption && pixels==width && dark==night) return true;
+        dismiss();
+        if (width!=pixels || dark!=night) cache.clear();
+        width=pixels;
+        dark=night;
+        auto *image=cache.load_svg("rp_support_"+hint.diagram,width,0,false,dark);
+        if (!image || !image->IsOk()) return false;
+        source=from;
+        caption=title;
+        area=bounds;
+        SetBackgroundColour(dark?wxColour(36,41,48):wxColour(251,252,254));
+        drawing->SetBitmap(*image);
+        drawing->SetMinSize(get_bitmap_size(*image));
+        auto label=[&](wxStaticText *item,const wxString &s,bool bold) {
+            item->SetBackgroundColour(GetBackgroundColour());
+            item->SetForegroundColour(dark?wxColour(236,242,249):wxColour(26,42,54));
+            item->SetFont(bold ? from->GetFont().Bold() : from->GetFont());
+            item->SetLabelText(s);
+            item->Wrap(width);
+            item->InvalidateBestSize();
+            item->SetMinSize(item->GetBestSize());
+        };
+        label(heading,title,true);
+        label(description,reason.empty()?hint.text:reason+"\n\n"+hint.text,false);
+        SetSize(GetSizer()->CalcMin());
+        Layout();
+        timer.StartOnce(450);
+        return true;
+    }
+};
+wxWeakRef<SupportPopup> popup;
+void hide_support_tip() { if (popup) popup->dismiss(); }
+#else
+void hide_support_tip() {}
+#endif
+} // namespace
+
 void OG_CustomCtrl::OnMotion(wxMouseEvent& event)
 {
     const wxPoint pos = event.GetLogicalPosition(wxClientDC(this));
@@ -454,7 +608,23 @@ void OG_CustomCtrl::OnMotion(wxMouseEvent& event)
 
     // Set tooltips with information for each icon
     // BBS: markdown tip
-    if (!markdowntip.empty()) {
+    bool illustrated=false;
+    if (focusedLine && !event.Dragging() && !focusedLine->og_line.get_options().empty()) {
+        const auto &opt=focusedLine->og_line.get_options().front();
+        auto hint=support_hint(opt.opt.opt_key.empty() ? opt.opt_id : opt.opt.opt_key);
+        if (!hint.diagram.empty()) {
+#if wxUSE_POPUPWIN
+            if (!popup) popup=new SupportPopup(wxGetTopLevelParent(this));
+            illustrated=popup->offer(this,focusedLine->rect_label,focusedLine->og_line.label,hint,availability);
+#endif
+            if (!illustrated) tooltip=hint.text+"\n\n"+tooltip;
+        }
+    }
+    if (!illustrated) hide_support_tip();
+    if (illustrated) {
+        tooltip.clear();
+        availability.clear();
+    } else if (!markdowntip.empty()) {
         wxWindow* window = GetGrandParent();
         assert(focusedLine);
         wxPoint pos2 = { 250, focusedLine->rect_label.y };
@@ -480,6 +650,7 @@ void OG_CustomCtrl::OnMotion(wxMouseEvent& event)
 
 void OG_CustomCtrl::OnLeftDown(wxMouseEvent& event)
 {
+    hide_support_tip();
     const wxPoint pos = event.GetLogicalPosition(wxClientDC(this));
 
     for (const CtrlLine& line : ctrl_lines) {
@@ -538,6 +709,7 @@ void OG_CustomCtrl::OnLeftDown(wxMouseEvent& event)
 
 void OG_CustomCtrl::OnLeaveWin(wxMouseEvent& event)
 {
+    hide_support_tip();
     for (CtrlLine& line : ctrl_lines) {
         line.is_focused = false;
         line.is_row_toggle_hover = false;

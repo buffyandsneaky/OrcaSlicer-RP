@@ -9,8 +9,14 @@
 #include <catch2/catch_test_macros.hpp>
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Format/STL.hpp"
+#include "libslic3r/libslic3r.h"
 #include "test_utils.hpp"
 #include <boost/nowide/fstream.hpp>
+#include <admesh/stl.h>
+#include <cstddef>
+#include <map>
+#include <utility>
+#include <vector>
 
 using namespace Slic3r;
 
@@ -85,4 +91,66 @@ TEST_CASE("A binary STL whose facet bytes never exceed 127 is read as binary", "
     Model model;
     REQUIRE(load_stl(file.string().c_str(), &model));
     REQUIRE(is_approx(model.objects.front()->volumes.front()->mesh().size(), Vec3d(10, 10, 10)));
+}
+
+TEST_CASE("Facets are joined to the earliest facet with a free equal edge", "[stl]")
+{
+    // A sphere, a second one inside out in the same place and loose fans, so many edges have more than two facets.
+    TriangleMesh mesh = make_sphere(10., 2. * PI / 60.);
+    indexed_triangle_set its = mesh.its;
+    const size_t faces = its.indices.size();
+    for (size_t i = 0; i < faces; i += 3)
+        its.indices.emplace_back(its.indices[i][0], its.indices[i][2], its.indices[i][1]);
+    for (size_t i = 0; i < faces; i += 7)
+        its.indices.emplace_back(its.indices[i]);
+
+    stl_file stl;
+    stl.stats.number_of_facets = uint32_t(its.indices.size());
+    stl_allocate(&stl);
+    for (size_t i = 0; i < its.indices.size(); ++i)
+        for (int j = 0; j < 3; ++j)
+            stl.facet_start[i].vertex[j] = its.vertices[its.indices[i][j]];
+    // The loader starts from an edge of the first facet.
+    const auto edge_length = [&stl](size_t facet, int edge) -> float {
+        return (stl.facet_start[facet].vertex[edge] - stl.facet_start[facet].vertex[(edge + 1) % 3]).cwiseAbs().maxCoeff();
+    };
+    stl.stats.shortest_edge = edge_length(0, 0);
+    float shortest_edge = stl.stats.shortest_edge;
+    for (size_t i = 0; i < its.indices.size(); ++i)
+        for (int j = 0; j < 3; ++j)
+            shortest_edge = std::min(shortest_edge, edge_length(i, j));
+    stl_check_facets_exact(&stl);
+    REQUIRE(stl.stats.number_of_facets == its.indices.size());
+
+    // The rule spelled out: go over the edges in order and take the first waiting edge of another facet.
+    struct Edge { int facet, edge; bool reversed; };
+    std::map<std::pair<int, int>, std::vector<Edge>> waiting;
+    std::vector<stl_neighbors> expected(its.indices.size());
+    int  connected = 0;
+    for (int facet = 0; facet < int(its.indices.size()); ++facet)
+        for (int edge = 0; edge < 3; ++edge) {
+            const int a = its.indices[facet][edge], b = its.indices[facet][(edge + 1) % 3];
+            const Edge current{ facet, edge, a > b };
+            std::vector<Edge> &others = waiting[std::minmax(a, b)];
+            const auto match = std::find_if(others.begin(), others.end(), [facet](const Edge &other) { return other.facet != facet; });
+            if (match == others.end()) {
+                others.push_back(current);
+                continue;
+            }
+            const int flip = match->reversed == current.reversed ? 3 : 0;
+            expected[facet].neighbor[edge]                      = match->facet;
+            expected[facet].which_vertex_not[edge]              = char((match->edge + 2) % 3 + flip);
+            expected[match->facet].neighbor[match->edge]         = facet;
+            expected[match->facet].which_vertex_not[match->edge] = char((edge + 2) % 3 + flip);
+            others.erase(match);
+            connected += 2;
+        }
+    size_t different = 0;
+    for (size_t i = 0; i < expected.size(); ++i)
+        for (int j = 0; j < 3; ++j)
+            different += stl.neighbors_start[i].neighbor[j] != expected[i].neighbor[j] ||
+                         (expected[i].neighbor[j] != -1 && stl.neighbors_start[i].which_vertex_not[j] != expected[i].which_vertex_not[j]);
+    CHECK(different == 0);
+    CHECK(stl.stats.connected_edges == connected);
+    CHECK(stl.stats.shortest_edge == shortest_edge);
 }

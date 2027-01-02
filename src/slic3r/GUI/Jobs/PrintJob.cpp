@@ -1,3 +1,4 @@
+#include "libslic3r/VirtualPrinter.hpp"
 #include "PrintJob.hpp"
 #include "libslic3r/LifecycleEvents.hpp"
 #include "libslic3r/Model.hpp"
@@ -159,6 +160,7 @@ wxString PrintJob::get_http_error_msg(unsigned int status, std::string body)
 
 void PrintJob::process(Ctl &ctl)
 {
+    if (virtual_printer()) throw std::runtime_error("Virtual H2C is offline");
     /* display info */
     std::string msg;
     int curr_percent = 10;

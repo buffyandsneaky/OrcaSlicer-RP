@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -197,6 +198,14 @@ public:
     // is there" is not enough to call it installed, and a vendor wrongly
     // believed installed is never repaired.
     static Semver usable_version(const std::string& path, const std::string& expected_vendor_name);
+
+    // Read both name sets in one validated pass. On failure neither set changes.
+    static bool read_preset_names(const std::string& path, const std::string& vendor_name, Preset::Type type,
+                                  std::unordered_set<std::string>& exact, std::unordered_set<std::string>& legacy);
+
+    // Identity of the cache header for a resolver-local name index. The full
+    // length, CRC and vendor stamps are still verified when building the index.
+    static std::string header_stamp(const std::string& path);
 
     // Whether a cache carries a preset of `type` under `preset_name`, without
     // installing any of them. False when the file is not a cache this build can

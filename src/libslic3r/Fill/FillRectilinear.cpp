@@ -775,7 +775,7 @@ enum DirectionMask
     DIR_BACKWARD = 2
 };
 
-static std::vector<SegmentedIntersectionLine> slice_region_by_vertical_lines(const ExPolygonWithOffset &poly_with_offset, size_t n_vlines, coord_t x0, coord_t line_spacing)
+static std::vector<SegmentedIntersectionLine> slice_region_by_vertical_lines(const ExPolygonWithOffset &poly_with_offset, size_t n_vlines, coord_t x0, coord_t line_spacing, bool grid_sample = false)
 {
     // Allocate storage for the segments.
     std::vector<SegmentedIntersectionLine> segs(n_vlines, SegmentedIntersectionLine());
@@ -936,7 +936,7 @@ static std::vector<SegmentedIntersectionLine> slice_region_by_vertical_lines(con
 #else // INFILL_DEBUG_OUTPUT
     #define INFILL_DEBUG_ASSERT(CONDITION) assert(CONDITION)
 #endif // INFILL_DEBUG_OUTPUT
-#define ASSERT_THROW(CONDITION) do { INFILL_DEBUG_ASSERT(CONDITION); if (! (CONDITION)) throw InfillFailedException(); } while (0)
+#define ASSERT_THROW(CONDITION) do { if (!grid_sample) { INFILL_DEBUG_ASSERT(CONDITION); } if (! (CONDITION)) throw InfillFailedException(); } while (0)
     for (size_t i_seg = 0; i_seg < segs.size(); ++ i_seg) {
         SegmentedIntersectionLine &sil = segs[i_seg];
         // The intersection points have to be even.
@@ -959,6 +959,7 @@ static std::vector<SegmentedIntersectionLine> slice_region_by_vertical_lines(con
 #undef INFILL_DEBUG_ASSERT
 #ifdef INFILL_DEBUG_OUTPUT
     } catch (const InfillFailedException & /* ex */) {
+        if (grid_sample) throw;
         // Export the buggy result into an SVG file.
         static int iRun = 0;
         BoundingBox bbox = get_extents(poly_with_offset.polygons_src);
@@ -2757,8 +2758,9 @@ static void polylines_from_paths(const std::vector<MonotonicRegionLink> &path, c
     }
 }
 
-// Produce the lines from left to right in a single sweep across the holes, each vertical line in the direction opposite to the one before.
-static void polylines_from_global_sweep(const ExPolygonWithOffset &poly_with_offset, const std::vector<SegmentedIntersectionLine> &segs, Polylines &polylines_out)
+// Produce the lines from left to right in a single sweep across the holes, each vertical line in the direction opposite to the one before,
+// or all of them in the same direction.
+static void polylines_from_global_sweep(const ExPolygonWithOffset &poly_with_offset, const std::vector<SegmentedIntersectionLine> &segs, bool one_way, Polylines &polylines_out)
 {
     auto outer_point = [](const SegmentedIntersectionLine &vline, int inner) {
         return Point(vline.pos, vline.intersections[vline.intersections[inner].is_low() ? inner - 1 : inner + 1].pos());
@@ -2795,7 +2797,7 @@ static void polylines_from_global_sweep(const ExPolygonWithOffset &poly_with_off
             prev_end = -1;
         }
         prev_end = lines.empty() ? -1 : lines.back().second;
-        if (! lines.empty())
+        if (! lines.empty() && ! one_way)
             going_up = ! going_up;
     }
 }
@@ -2886,8 +2888,11 @@ bool FillRectilinear::fill_surface_by_lines(const Surface *surface, const FillPa
 
     // define flow spacing according to requested density
     if (params.full_infill() && !params.dont_adjust) {
+        const coord_t original_line_spacing = line_spacing;
         line_spacing = this->_adjust_solid_spacing(bounding_box_src.size().x(), line_spacing);
-        this->spacing = unscale<double>(line_spacing);
+        // Preserve the original flow spacing at 100% density if no adjustment is needed.
+        if (params.density != 1.f || line_spacing != original_line_spacing)
+            this->spacing = unscale<double>(line_spacing);
     } else if (fit_bridge) {
         // Orca: space the lines evenly between both sides of the bridge, the outer ones next to the walls.
         const coord_t spacing     = scaled<coord_t>(this->spacing);
@@ -2963,7 +2968,22 @@ bool FillRectilinear::fill_surface_by_lines(const Surface *surface, const FillPa
     //FIXME this is a hack to get the monotonic infill rolling. We likely want a smarter switch, likely based on user decison.
     bool monotonic_infill = params.monotonic; // || params.density > 0.99;
     if (params.global_fill) {
-        polylines_from_global_sweep(poly_with_offset, segs, polylines_out);
+        polylines_from_global_sweep(poly_with_offset, segs, params.pattern == ipOneWayRectilinear, polylines_out);
+        if (params.pattern == ipOneWayRectilinear && params.lower_slices != nullptr) {
+            // Start where the bridge is held.
+            BoundingBox bbox = get_extents(surface->expolygon);
+            bbox.offset(SCALED_EPSILON);
+            const ExPolygons lower = union_ex(ClipperUtils::clip_clipper_polygons_with_subject_bbox(*params.lower_slices, bbox));
+            auto held = [&lower, angle = double(rotate_vector.first)](const Point &point) {
+                return int(std::any_of(lower.begin(), lower.end(), [point = point.rotated(angle)](const ExPolygon &ex) { return ex.contains(point); }));
+            };
+            int  more_starts_held = 0;
+            for (auto it = polylines_out.begin() + n_polylines_out_initial; it != polylines_out.end(); ++ it)
+                more_starts_held += held(it->first_point()) - held(it->last_point());
+            if (more_starts_held < 0)
+                for (auto it = polylines_out.begin() + n_polylines_out_initial; it != polylines_out.end(); ++ it)
+                    it->reverse();
+        }
     } else if (monotonic_infill) {
         // Sometimes the outer contour pinches the inner contour from both sides along a single vertical line.
         // This situation is not handled correctly by generate_montonous_regions().
@@ -3918,14 +3938,37 @@ Polylines FillSupportBase::fill_surface(const Surface *surface, const FillParams
 // than spacing (in cases where two ExPolygon are closer than spacing).
 Points sample_grid_pattern(const ExPolygon& expolygon, coord_t spacing, const BoundingBox& global_bounding_box)
 {
-    ExPolygonWithOffset poly_with_offset(expolygon, 0, 0, 0);
-    std::vector<SegmentedIntersectionLine> segs = slice_region_by_vertical_lines(
-        poly_with_offset, 
-        (global_bounding_box.max.x() - global_bounding_box.min.x() + spacing - 1) / spacing,
-        global_bounding_box.min.x(),
-        spacing);
+    // Preserve the layer-wide X grid, but allocate only columns that can
+    // intersect this island. The upper bound of the global grid is exclusive.
+    if (expolygon.empty() || spacing <= 0)
+        return {};
+    const BoundingBox box = get_extents(expolygon);
+    const int64_t origin = global_bounding_box.min.x();
+    const int64_t first = std::max<int64_t>(0, (int64_t(box.min.x()) - origin + spacing - 1) / spacing);
+    const int64_t stop = std::min((int64_t(global_bounding_box.max.x()) - origin + spacing - 1) / spacing,
+                                  (int64_t(box.max.x()) - origin) / spacing + 1);
+    if (stop <= first)
+        return {};
 
+    ExPolygonWithOffset poly_with_offset(expolygon, 0, 0, 0);
+    std::vector<SegmentedIntersectionLine> segs;
     Points out;
+    try {
+        segs = slice_region_by_vertical_lines(poly_with_offset, size_t(stop - first), coord_t(origin + first * spacing), spacing, true);
+    } catch (const InfillFailedException &) {
+        // Lightning needs points, not joined infill paths. On a pinched
+        // contour, test the same lattice directly against the original
+        // polygon and holes instead of pairing an invalid crossing list.
+        BOOST_LOG_TRIVIAL(warning) << "Lightning grid: testing interior points after ambiguous scanline intersections";
+        const int64_t y0 = int64_t(box.min.y()) - box.min.y() % spacing;
+        for (int64_t i = first; i < stop; ++i)
+            for (int64_t y = y0; y < box.max.y(); y += spacing) {
+                const Point point(coord_t(origin + i * spacing), coord_t(y));
+                if (expolygon.contains(point, false))
+                    out.push_back(point);
+            }
+        return out;
+    }
     for (const SegmentedIntersectionLine &sil : segs) {
         for (size_t i = 0; i < sil.intersections.size(); i += 2) {
             coord_t a = sil.intersections[i].pos();

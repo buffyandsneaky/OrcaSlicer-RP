@@ -92,3 +92,19 @@ TEST_CASE("Overlapping objects are reported at their lowest conflicting layer", 
     REQUIRE(conflict.has_value());
     CHECK_THAT(conflict->_height, WithinAbs(print.objects().front()->layers().front()->bottom_z(), EPSILON));
 }
+
+TEST_CASE("Two lines on top of each other overlap in every direction", "[ConflictChecker]")
+{
+    // Of two lines of 10 mm on the same straight the second one begins 6 mm further, so 4 mm overlap.
+    for (int degrees = 0; degrees < 360; ++degrees) {
+        INFO(degrees << " degrees");
+        const double angle = degrees * PI / 180.;
+        const auto   at    = [angle](double distance) { return Point(scale_(50. + distance * cos(angle)), scale_(50. + distance * sin(angle))); };
+        double length = -1.;
+        CHECK(Line(at(0.), at(10.)).overlap(Line(at(6.), at(16.)), length));
+        CHECK(std::abs(unscale<double>(length) - 4.) < 0.01);
+        CHECK(Line(at(0.), at(10.)).overlap(Line(at(16.), at(6.)), length));
+        CHECK(std::abs(unscale<double>(length) - 4.) < 0.01);
+        CHECK_FALSE(Line(at(0.), at(10.)).overlap(Line(at(12.), at(20.)), length));
+    }
+}

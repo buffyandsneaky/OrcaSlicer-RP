@@ -26,6 +26,7 @@
 #include <math.h>
 
 #include <algorithm>
+#include <array>
 #include <vector>
 
 #include <boost/predef/other/endian.h>
@@ -33,6 +34,11 @@
 // Boost pool: Don't use mutexes to synchronize memory allocation.
 #define BOOST_POOL_NO_MT
 #include <boost/pool/object_pool.hpp>
+
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_for.h>
+#include <tbb/parallel_reduce.h>
+#include <tbb/parallel_sort.h>
 
 #include "stl.h"
 
@@ -42,7 +48,16 @@ struct HashEdge {
 	// Compare two keys.
 	bool operator==(const HashEdge &rhs) const { return memcmp(key, rhs.key, sizeof(key)) == 0; }
 	bool operator!=(const HashEdge &rhs) const { return ! (*this == rhs); }
-	int  hash(int M) const { return ((key[0] / 11 + key[1] / 7 + key[2] / 3) ^ (key[3] / 11  + key[4] / 7 + key[5] / 3)) % M; }
+	// All bits of the key take part: coordinates on a regular grid differ in a few high bits only.
+	uint64_t hash() const {
+		uint64_t h = 0;
+		for (uint32_t k : key) {
+			h = (h ^ k) * 0x9E3779B97F4A7C15ull;
+			h ^= h >> 32;
+		}
+		return h;
+	}
+	int  hash(int M) const { return int(this->hash() % uint64_t(M)); }
 
 	// Index of a facet owning this edge.
 	int        facet_number;
@@ -58,7 +73,11 @@ struct HashEdge {
 	    	float max_diff = std::max(diff(0), std::max(diff(1), diff(2)));
 	    	stl->stats.shortest_edge = std::min(max_diff, stl->stats.shortest_edge);
 	  	}
+	  	this->load_key(a, b);
+	}
 
+	void load_key(const stl_vertex *a, const stl_vertex *b)
+	{
 	  	// Ensure identical vertex ordering of equal edges.
 	  	// This method is numerically robust.
 	  	if (vertex_lower(*a, *b)) {
@@ -160,6 +179,30 @@ struct HashTableEdges {
 	size_t 					collisions 	= 0;
 #endif /* NDEBUG */
 
+	// Edges equal for hashing. Edgesof different facet are allowed to be matched.
+	static inline bool edges_equal(const HashEdge &edge_a, const HashEdge &edge_b)
+	{
+	    return edge_a.facet_number != edge_b.facet_number && edge_a == edge_b;
+	}
+
+	// Connect edge_a with edge_b.
+	static void connect_neighbors(stl_file *stl, const HashEdge &edge_a, const HashEdge &edge_b)
+	{
+		// Facet a's neighbor is facet b
+		stl->neighbors_start[edge_a.facet_number].neighbor[edge_a.which_edge % 3] = edge_b.facet_number;	/* sets the .neighbor part */
+		stl->neighbors_start[edge_a.facet_number].which_vertex_not[edge_a.which_edge % 3] = (edge_b.which_edge + 2) % 3; /* sets the .which_vertex_not part */
+
+		// Facet b's neighbor is facet a
+		stl->neighbors_start[edge_b.facet_number].neighbor[edge_b.which_edge % 3] = edge_a.facet_number;	/* sets the .neighbor part */
+		stl->neighbors_start[edge_b.facet_number].which_vertex_not[edge_b.which_edge % 3] = (edge_a.which_edge + 2) % 3; /* sets the .which_vertex_not part */
+
+		if ((edge_a.which_edge < 3 && edge_b.which_edge < 3) || (edge_a.which_edge > 2 && edge_b.which_edge > 2)) {
+			// These facets are oriented in opposite directions, their normals are probably messed up.
+			stl->neighbors_start[edge_a.facet_number].which_vertex_not[edge_a.which_edge % 3] += 3;
+			stl->neighbors_start[edge_b.facet_number].which_vertex_not[edge_b.which_edge % 3] += 3;
+		}
+	}
+
 private:
 	static inline size_t hash_size_from_nr_faces(const size_t nr_faces)
 	{
@@ -233,28 +276,10 @@ private:
 		}
 	}
 
-	// Edges equal for hashing. Edgesof different facet are allowed to be matched.
-	static inline bool edges_equal(const HashEdge &edge_a, const HashEdge &edge_b)
-	{
-	    return edge_a.facet_number != edge_b.facet_number && edge_a == edge_b;
-	}
-
 	// Connect edge_a with edge_b, update edge connection statistics.
 	static void record_neighbors(stl_file *stl, const HashEdge &edge_a, const HashEdge &edge_b)
 	{
-		// Facet a's neighbor is facet b
-		stl->neighbors_start[edge_a.facet_number].neighbor[edge_a.which_edge % 3] = edge_b.facet_number;	/* sets the .neighbor part */
-		stl->neighbors_start[edge_a.facet_number].which_vertex_not[edge_a.which_edge % 3] = (edge_b.which_edge + 2) % 3; /* sets the .which_vertex_not part */
-
-		// Facet b's neighbor is facet a
-		stl->neighbors_start[edge_b.facet_number].neighbor[edge_b.which_edge % 3] = edge_a.facet_number;	/* sets the .neighbor part */
-		stl->neighbors_start[edge_b.facet_number].which_vertex_not[edge_b.which_edge % 3] = (edge_a.which_edge + 2) % 3; /* sets the .which_vertex_not part */
-
-		if ((edge_a.which_edge < 3 && edge_b.which_edge < 3) || (edge_a.which_edge > 2 && edge_b.which_edge > 2)) {
-			// These facets are oriented in opposite directions, their normals are probably messed up.
-			stl->neighbors_start[edge_a.facet_number].which_vertex_not[edge_a.which_edge % 3] += 3;
-			stl->neighbors_start[edge_b.facet_number].which_vertex_not[edge_b.which_edge % 3] += 3;
-		}
+		connect_neighbors(stl, edge_a, edge_b);
 
 		// Count successful connects:
 		// Total connects:
@@ -426,6 +451,75 @@ private:
 	}
 };
 
+// Connect every edge with the earliest unconnected edge of another facet between the same two points, in the order of the facets.
+// Only equal edges affect each other. Sorting brings them together, so that the groups are independent of each other.
+static void connect_exact_edges(stl_file *stl)
+{
+	struct SortedEdge {
+		uint64_t hash;
+		uint32_t facet;
+		uint32_t edge;
+		bool operator<(const SortedEdge &rhs) const {
+			return hash != rhs.hash ? hash < rhs.hash : facet != rhs.facet ? facet < rhs.facet : edge < rhs.edge;
+		}
+	};
+	auto load = [stl](HashEdge &out, size_t facet, int edge) {
+		out.facet_number = int(facet);
+		out.which_edge   = edge;
+		out.load_key(&stl->facet_start[facet].vertex[edge], &stl->facet_start[facet].vertex[(edge + 1) % 3]);
+	};
+	const size_t number_of_facets = stl->stats.number_of_facets;
+	std::vector<SortedEdge> edges(number_of_facets * 3);
+	tbb::parallel_for(tbb::blocked_range<size_t>(0, number_of_facets, 4096), [&](const tbb::blocked_range<size_t> &range) {
+		HashEdge edge;
+		for (size_t i = range.begin(); i < range.end(); ++ i)
+			for (int j = 0; j < 3; ++ j) {
+				load(edge, i, j);
+				edges[i * 3 + j] = { edge.hash(), uint32_t(i), uint32_t(j) };
+			}
+	});
+	tbb::parallel_sort(edges.begin(), edges.end());
+
+	// A range handles the groups that begin in it. Every edge is connected at most once, so no two threads write the same item.
+	tbb::parallel_for(tbb::blocked_range<size_t>(0, edges.size(), 4096), [&](const tbb::blocked_range<size_t> &range) {
+		std::vector<HashEdge> unconnected;
+		size_t i = range.begin();
+		while (i > 0 && i < range.end() && edges[i].hash == edges[i - 1].hash)
+			++ i;
+		while (i < range.end()) {
+			const uint64_t hash = edges[i].hash;
+			unconnected.clear();
+			for (; i < edges.size() && edges[i].hash == hash; ++ i) {
+				HashEdge edge;
+				load(edge, edges[i].facet, edges[i].edge);
+				auto match = std::find_if(unconnected.begin(), unconnected.end(),
+					[&edge](const HashEdge &other) { return HashTableEdges::edges_equal(edge, other); });
+				if (match == unconnected.end())
+					unconnected.emplace_back(edge);
+				else {
+					HashTableEdges::connect_neighbors(stl, edge, *match);
+					unconnected.erase(match);
+				}
+			}
+		}
+	});
+
+	// Facets with at least one, two and three connected edges.
+	using Counts = std::array<int, 3>;
+	const Counts counts = tbb::parallel_reduce(tbb::blocked_range<size_t>(0, number_of_facets, 4096), Counts{ 0, 0, 0 },
+		[stl](const tbb::blocked_range<size_t> &range, Counts sum) {
+			for (size_t i = range.begin(); i < range.end(); ++ i)
+				for (int n = stl->neighbors_start[i].num_neighbors(); n > 0; -- n)
+					++ sum[n - 1];
+			return sum;
+		},
+		[](Counts a, const Counts &b) { for (int i = 0; i < 3; ++ i) a[i] += b[i]; return a; });
+	stl->stats.connected_facets_1_edge = counts[0];
+	stl->stats.connected_facets_2_edge = counts[1];
+	stl->stats.connected_facets_3_edge = counts[2];
+	stl->stats.connected_edges         = counts[0] + counts[1] + counts[2];
+}
+
 // This function builds the neighbors list.  No modifications are made
 // to any of the facets.  The edges are said to match only if all six
 // floats of the first edge matches all six floats of the second edge.
@@ -454,22 +548,19 @@ void stl_check_facets_exact(stl_file *stl)
 		  	++ i;
   	}
 
-  	// Initialize hash table.
-  	HashTableEdges hash_table(stl->stats.number_of_facets);
 	for (auto &neighbor : stl->neighbors_start)
 		neighbor.reset();
 
-  	// Connect neighbor edges.
 	for (uint32_t i = 0; i < stl->stats.number_of_facets; ++ i) {
 		const stl_facet &facet = stl->facet_start[i];
 		for (int j = 0; j < 3; ++ j) {
-			HashEdge edge;
-			edge.facet_number = i;
-			edge.which_edge = j;
-			edge.load_exact(stl, &facet.vertex[j], &facet.vertex[(j + 1) % 3]);
-			hash_table.insert_edge_exact(stl, edge);
+			stl_vertex diff = (facet.vertex[j] - facet.vertex[(j + 1) % 3]).cwiseAbs();
+			float max_diff = std::max(diff(0), std::max(diff(1), diff(2)));
+			stl->stats.shortest_edge = std::min(max_diff, stl->stats.shortest_edge);
 		}
 	}
+
+	connect_exact_edges(stl);
 
 #if 0
 	printf("Number of faces: %d, number of manifold edges: %d, number of connected edges: %d, number of unconnected edges: %d\r\n", 

@@ -20,6 +20,8 @@
 
 #include <functional>
 #include <iterator>
+#include <limits>
+#include <map>
 #include <unordered_map>
 #include <atomic>
 #include <utility>
@@ -210,12 +212,14 @@ ObjectExtrusions getAllLayersExtrusionPathsFromObject(PrintObject *obj)
 {
     ObjectExtrusions oe;
 
-    for (auto layerPtr : obj->layers()) {
-        auto perimeters = getExtrusionPathsFromLayer(layerPtr->regions());
-        oe.perimeters.insert(oe.perimeters.end(), std::make_move_iterator(perimeters.begin()), std::make_move_iterator(perimeters.end()));
-    }
+    // Copying the paths only reads the finished layers, so layers are independent. They are joined in order.
+    std::vector<ExtrusionLayers> perimeters(obj->layers().size());
+    tbb::parallel_for(size_t(0), perimeters.size(), [obj, &perimeters](size_t i) { perimeters[i] = getExtrusionPathsFromLayer(obj->layers()[i]->regions()); });
+    for (ExtrusionLayers &layer : perimeters)
+        oe.perimeters.insert(oe.perimeters.end(), std::make_move_iterator(layer.begin()), std::make_move_iterator(layer.end()));
 
-    for (auto supportLayerPtr : obj->support_layers()) { oe.support.push_back(getExtrusionPathsFromSupportLayer(supportLayerPtr)); }
+    oe.support.resize(obj->support_layers().size());
+    tbb::parallel_for(size_t(0), oe.support.size(), [obj, &oe](size_t i) { oe.support[i] = getExtrusionPathsFromSupportLayer(obj->support_layers()[i]); });
 
     return oe;
 }
@@ -240,6 +244,91 @@ ConflictComputeOpt ConflictChecker::find_inter_of_lines(const LineWithIDs &lines
         }
     }
     return {};
+}
+
+// Two lines are only ever compared when they share a grid cell, and a line never leaves the cell box of its end points.
+// Dropping lines whose box meets no other object's box therefore removes no candidate pair and keeps the order of the rest.
+static void drop_isolated_lines(LineWithIDs &lines)
+{
+    using namespace RasterizationImpl;
+    struct CellBox
+    {
+        IndexPair min{std::numeric_limits<int64_t>::max(), std::numeric_limits<int64_t>::max()};
+        IndexPair max{std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::min()};
+        void      merge(const IndexPair &cell)
+        {
+            min = {std::min(min.first, cell.first), std::min(min.second, cell.second)};
+            max = {std::max(max.first, cell.first), std::max(max.second, cell.second)};
+        }
+        bool meets(const CellBox &other) const
+        {
+            return min.first <= other.max.first && other.min.first <= max.first && min.second <= other.max.second && other.min.second <= max.second;
+        }
+    };
+    auto box_of = [](const Line &line) {
+        CellBox box;
+        box.merge(point_map_grid_index(line.a, scale_(1), scale_(1)));
+        box.merge(point_map_grid_index(line.b, scale_(1), scale_(1)));
+        return box;
+    };
+
+    std::map<const void *, CellBox> boxes;
+    for (const LineWithID &line : lines) {
+        const CellBox box = box_of(line._line);
+        CellBox      &all = boxes[line._id];
+        all.merge(box.min);
+        all.merge(box.max);
+    }
+    std::map<const void *, std::vector<CellBox>> neighbours;
+    for (const auto &[id, box] : boxes) {
+        std::vector<CellBox> &list = neighbours[id];
+        for (const auto &[other_id, other] : boxes)
+            if (other_id != id && box.meets(other)) list.push_back(other);
+    }
+    lines.erase(std::remove_if(lines.begin(), lines.end(), [&](const LineWithID &line) {
+        const std::vector<CellBox> &list = neighbours.find(line._id)->second;
+        if (list.empty()) return true;
+        const CellBox box = box_of(line._line);
+        return std::none_of(list.begin(), list.end(), [&box](const CellBox &other) { return box.meets(other); });
+    }), lines.end());
+}
+
+std::optional<std::pair<ConflictComputeResult, float>> ConflictChecker::find_first_conflict(LinesBucketQueue &queue)
+{
+    // Walking the queue is ordered but cheap. Only the ranges are recorded here, so the lines of a step exist
+    // just while that step is being examined.
+    struct Step
+    {
+        float                                                             bottom_z;
+        std::vector<std::pair<const LinesBucket *, std::pair<int, int>>> parts;
+    };
+    std::vector<Step> steps;
+    while (queue.valid()) {
+        Step step;
+        for (const LinesBucket &bucket : queue.line_buckets)
+            if (bucket.valid()) step.parts.emplace_back(&bucket, bucket.curRange());
+        step.bottom_z = queue.getCurrBottomZ();
+        steps.push_back(std::move(step));
+    }
+
+    // Keep the lowest step with a conflict, so the reported one does not depend on which worker finishes first.
+    std::atomic<size_t>                first{steps.size()};
+    std::vector<ConflictComputeOpt> found(steps.size());
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, steps.size()), [&](const tbb::blocked_range<size_t> &range) {
+        for (size_t i = range.begin(); i < range.end() && i < first.load(std::memory_order_relaxed); ++i) {
+            LineWithIDs lines;
+            for (const auto &[bucket, piles] : steps[i].parts) bucket->append_lines(piles, lines);
+            drop_isolated_lines(lines);
+            found[i] = find_inter_of_lines(lines);
+            if (found[i]) {
+                size_t seen = first.load();
+                while (i < seen && !first.compare_exchange_weak(seen, i)) {}
+                break;
+            }
+        }
+    });
+    if (first == steps.size()) return {};
+    return std::make_pair(*found[first], steps[first].bottom_z);
 }
 
 ConflictResultOpt ConflictChecker::find_inter_of_lines_in_diff_objs(PrintObjectPtrs                      objs,
@@ -284,32 +373,10 @@ ConflictResultOpt ConflictChecker::find_inter_of_lines_in_diff_objs(PrintObjectP
         }
     }
 
-    std::vector<LineWithIDs> layersLines;
-    std::vector<float>       bottomZs;
-    while (conflictQueue.valid()) {
-        LineWithIDs lines = conflictQueue.getCurLines();
-        float curBottomZ = conflictQueue.getCurrBottomZ();
-        bottomZs.push_back(curBottomZ);
-        layersLines.push_back(std::move(lines));
-    }
-
-    // Each layer gets its own slot, and the lowest conflicting layer is reported, so the report doesn't depend on which
-    // task finds a conflict first. A task stops at the first conflict in its range, as the rest of the range is higher.
-    std::vector<ConflictComputeOpt> conflicts(layersLines.size());
-    tbb::parallel_for(tbb::blocked_range<size_t>(0, layersLines.size()), [&](const tbb::blocked_range<size_t> &range) {
-        for (size_t i = range.begin(); i < range.end(); i++) {
-            conflicts[i] = find_inter_of_lines(layersLines[i]);
-            if (conflicts[i].has_value())
-                break;
-        }
-    });
-
-    const auto conflict = std::find_if(conflicts.begin(), conflicts.end(),
-                                       [](const ConflictComputeOpt &c) { return c.has_value(); });
-    if (conflict != conflicts.end()) {
-        const void *ptr1           = (*conflict)->_obj1;
-        const void *ptr2           = (*conflict)->_obj2;
-        float       conflictPrintZ = bottomZs[conflict - conflicts.begin()];
+    if (const auto conflict = find_first_conflict(conflictQueue)) {
+        const void *ptr1           = conflict->first._obj1;
+        const void *ptr2           = conflict->first._obj2;
+        float       conflictPrintZ = conflict->second;
         if (wtdptr.has_value()) {
             const FakeWipeTower *wtdp = wtdptr.value();
             if (ptr1 == wtdp || ptr2 == wtdp) {

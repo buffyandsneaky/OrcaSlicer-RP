@@ -1,3 +1,4 @@
+#include "Support/SolubleFill.hpp"
 #include "ExPolygon.hpp"
 #include "Config.hpp"
 #include "Exception.hpp"
@@ -673,11 +674,22 @@ void PrintObject::prepare_infill()
     // Here the stTop / stBottomBridge / stBottom infill is turned to just stInternal if zero top / bottom infill layers are configured.
     // Also tiny stInternal surfaces are turned to stInternalSolid.
     BOOST_LOG_TRIVIAL(info) << "Preparing fill surfaces..." << log_memory_info();
-    for (auto *layer : m_layers)
-        for (auto *region : layer->m_regions) {
-            region->prepare_fill_surfaces();
-            m_print->throw_if_canceled();
-        }
+    // Each region only reclassifies its own surfaces. Complete all layers
+    // before vertical shell discovery starts reading neighboring surfaces.
+    const auto prepare = [this](const tbb::blocked_range<size_t> &range) {
+        for (size_t i = range.begin(); i < range.end(); ++i)
+            for (auto *region : m_layers[i]->m_regions) {
+                region->prepare_fill_surfaces();
+                m_print->throw_if_canceled();
+            }
+    };
+    const tbb::blocked_range<size_t> layers(0, m_layers.size(), 16);
+#ifndef SLIC3R_DEBUG_SLICE_PROCESSING
+    if (layers.is_divisible())
+        tbb::parallel_for(layers, prepare);
+    else
+#endif
+        prepare(layers);
 
 
     // Add solid fills to ensure the shell vertical thickness.
@@ -954,9 +966,20 @@ void PrintObject::clear_overhangs_for_lift()
 
 static const float g_min_overhang_percent_for_lift = 0.3f;
 
-void PrintObject::detect_overhangs_for_lift()
+void PrintObject::detect_overhangs_for_lift(bool needed)
 {
-    if (this->set_started(posDetectOverhangsForLift)) {
+    const bool started = this->set_started(posDetectOverhangsForLift);
+    // A later incremental job may require masks even when the previous
+    // effective settings did not invalidate this step.
+    if (started || (needed && m_lift_masks_deferred)) {
+        if (!needed) {
+            clear_overhangs_for_lift();
+            for (Layer *layer : m_layers)
+                layer->loverhangs_bbox = BoundingBox();
+            m_lift_masks_deferred = true;
+            this->set_done(posDetectOverhangsForLift);
+            return;
+        }
         const double nozzle_diameter = m_print->config().nozzle_diameter.get_at(0);
         const coordf_t line_width = this->config().get_abs_value("line_width", nozzle_diameter);
 
@@ -982,7 +1005,9 @@ void PrintObject::detect_overhangs_for_lift()
                 }
             });
 
-        this->set_done(posDetectOverhangsForLift);
+        m_lift_masks_deferred = false;
+        if (started)
+            this->set_done(posDetectOverhangsForLift);
     }
 }
 
@@ -990,6 +1015,10 @@ void PrintObject::generate_support_material(bool with_belt_brim)
 {
     if (this->set_started(posSupportMaterial)) {
         this->clear_support_layers();
+        // With supports only enforced on the first layers, the tree supports detect no overhangs and use what the
+        // layers hold. Clear what posDetectOverhangsForLift left there in the previous slice. It runs again after this
+        // step.
+        this->clear_overhangs_for_lift();
 
         if(!has_support() && !m_print->get_no_check_flag()) {
             // BBS: pop a warning if objects have significant amount of overhangs but support material is not enabled
@@ -1333,8 +1362,11 @@ AdaptiveInfillFields PrintObject::prepare_adaptive_infill_fields() const
 void PrintObject::clear_layers()
 {
     if (!m_shared_object) {
-        for (Layer *l : m_layers)
-            delete l;
+        // Every layer owns its regions and extrusions, releasing them does not look at the other layers.
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, m_layers.size()), [this](const tbb::blocked_range<size_t> &range) {
+            for (size_t i = range.begin(); i != range.end(); ++ i)
+                delete m_layers[i];
+        });
         m_layers.clear();
         for (Layer *l : m_belt_truncated_layers)
             delete l;
@@ -1370,8 +1402,10 @@ SupportLayer* PrintObject::get_support_layer_at_printz(coordf_t print_z, coordf_
 void PrintObject::clear_support_layers()
 {
     if (!m_shared_object) {
-        for (SupportLayer* l : m_support_layers)
-            delete l;
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, m_support_layers.size()), [this](const tbb::blocked_range<size_t> &range) {
+            for (size_t i = range.begin(); i != range.end(); ++ i)
+                delete m_support_layers[i];
+        });
         m_support_layers.clear();
         for (auto l : m_layers) {
             l->sharp_tails.clear();
@@ -1539,6 +1573,8 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "detect_overhang_wall"
             || opt_key == "initial_layer_line_width"
             || opt_key == "inner_wall_line_width"
+            // Overhanging walls are as wide as the bridge lines.
+            || opt_key == "bridge_line_width"
             || opt_key == "infill_wall_overlap"
             || opt_key == "top_bottom_infill_wall_overlap"
             || opt_key == "seam_gap"
@@ -1615,6 +1651,12 @@ bool PrintObject::invalidate_state_by_config_options(
             steps.emplace_back(posSlice);
         } else if (opt_key == "enable_support") {
             steps.emplace_back(posSupportMaterial);
+            // Orca: with supports, Auto picks no waves for the bridges.
+            for (size_t region_id = 0; region_id < this->num_printing_regions(); ++ region_id) {
+                const PrintRegionConfig &config = this->printing_region(region_id).config();
+                if (config.bridge_pattern == ipAuto || config.cantilever_bridge_pattern == ipAuto)
+                    steps.emplace_back(posInfill);
+            }
             if (m_config.support_top_z_distance == 0.) {
             	// Enabling / disabling supports while soluble support interface is enabled.
             	// This changes the bridging logic (bridging enabled without supports, disabled with supports).
@@ -1729,7 +1771,6 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "internal_bridge_angle" // ORCA: Internal bridge angle override
             || opt_key == "relative_bridge_angle" // ORCA: Relative bridge angle
             //BBS
-            || opt_key == "bridge_line_width"
             || opt_key == "bridge_density"
             || opt_key == "internal_bridge_density") {
             steps.emplace_back(posPrepareInfill);
@@ -1741,6 +1782,11 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "top_surface_global_fill"
             || opt_key == "bottom_surface_global_fill"
             || opt_key == "internal_solid_infill_pattern"
+            || opt_key == "bridge_pattern"
+            || opt_key == "cantilever_bridge_pattern"
+            || opt_key == "bridge_fill_order"
+            || opt_key == "bridge_global_fill"
+            || opt_key == "thick_wave_bridges"
             || opt_key == "external_fill_link_max_length"
             || opt_key == "infill_anchor"
             || opt_key == "infill_anchor_max"
@@ -1869,6 +1915,7 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "overhang_4_4_speed"
             || opt_key == "bridge_speed"
             || opt_key == "internal_bridge_speed"
+            || opt_key == "wave_bridge_speed"
             || opt_key == "support_interface_volumetric_flow"
             || opt_key == "bridge_volumetric_flow"
             || opt_key == "internal_bridge_volumetric_flow"
@@ -1935,6 +1982,13 @@ bool PrintObject::invalidate_state_by_config_options(
     return invalidated;
 }
 
+bool PrintObject::supports_depend_on_walls() const
+{
+    const bool leaves_out_bridges = is_tree(m_config.support_type.value) ? m_config.max_bridge_length.value > 0. :
+                                                                           m_config.bridge_no_support.value;
+    return this->has_support() && (leaves_out_bridges || m_config.thick_bridges.value);
+}
+
 bool PrintObject::invalidate_step(PrintObjectStep step)
 {
 	bool invalidated = Inherited::invalidate_step(step);
@@ -1943,6 +1997,8 @@ bool PrintObject::invalidate_step(PrintObjectStep step)
     if (step == posPerimeters) {
 		invalidated |= this->invalidate_steps({ posPrepareInfill, posInfill, posIroning, posContouring, posSimplifyPath, posSimplifyInfill });
         invalidated |= m_print->invalidate_steps({ psSkirtBrim });
+        if (this->supports_depend_on_walls())
+            invalidated |= this->invalidate_step(posSupportMaterial);
     } else if (step == posPrepareInfill) {
         invalidated |= this->invalidate_steps({ posInfill, posIroning, posContouring, posSimplifyPath, posSimplifyInfill });
     } else if (step == posInfill) {
@@ -1962,7 +2018,8 @@ bool PrintObject::invalidate_step(PrintObjectStep step)
         // The exact belt_floor_z_shift is recomputed when slice() runs again.
         m_belt_floor_z_shift_cache_valid = false;
     } else if (step == posSupportMaterial) {
-        invalidated |= this->invalidate_steps({ posSimplifySupportPath });
+        // The supports clear the overhangs of posDetectOverhangsForLift and may leave their own.
+        invalidated |= this->invalidate_steps({ posSimplifySupportPath, posDetectOverhangsForLift });
         invalidated |= m_print->invalidate_steps({ psSkirtBrim });
         // SlicingParameters depend on support config (enable_support /
         // raft_layers / enforce_support_layers feed min/max layer height in
@@ -4590,6 +4647,17 @@ PrintRegionConfig region_config_from_model_volume(const PrintRegionConfig &defau
         assert(volume.is_model_part());
     	apply_to_print_region_config(config, *layer_range_config, feature_overrides, variant_index);
     }
+    // Sacrificial material owns every feature, including layers with
+    // per-height filament overrides on the permanent part.
+    if (SupportRemoval::is_fill(volume)) {
+        const int slot = volume.extruder_id();
+        if (slot <= 0 || size_t(slot) > num_extruders)
+            throw SlicingError(_u8L("Soluble fill filament is missing. Check the region assignment."));
+        config.outer_wall_filament_id.value = config.inner_wall_filament_id.value = slot;
+        config.sparse_infill_filament_id.value = config.internal_solid_filament_id.value = slot;
+        config.top_surface_filament_id.value = config.bottom_surface_filament_id.value = slot;
+        config.fuzzy_skin.value = FuzzySkinType::Disabled_fuzzy;
+    }
     // Resolve feature defaults and clamp invalid extruders to index 1.
     clamp_feature_filament_to_valid(config.sparse_infill_filament_id, num_extruders);
     clamp_feature_filament_to_valid(config.outer_wall_filament_id, num_extruders);
@@ -4744,17 +4812,38 @@ SlicingParameters PrintObject::slicing_parameters(const DynamicPrintConfig &full
 }
 
 // returns 0-based indices of extruders used to print the object (without brim, support and other helper extrusions)
-std::vector<unsigned int> PrintObject::object_extruders() const
+std::vector<unsigned int> PrintObject::object_extruders(bool with_soluble_fills) const
 {
     std::vector<unsigned int> extruders;
     extruders.reserve(this->all_regions().size() * 3);
 
     //Orca: Collect extruders from all regions.
-    for (const PrintRegion &region : this->all_regions())
-        region.collect_object_printing_extruders(*this->print(), extruders);
+    if (with_soluble_fills) {
+        for (const PrintRegion &region : this->all_regions())
+            region.collect_object_printing_extruders(*this->print(), extruders);
+    } else {
+        // Modifiers and paint give a fill regions of their own, which belong to the fill at the end of their parents.
+        for (const PrintObjectRegions::LayerRangeRegions &range : m_shared_regions->layer_ranges) {
+            const auto collect = [&](const PrintRegion *region, int volume_region) {
+                while (range.volume_regions[volume_region].parent >= 0)
+                    volume_region = range.volume_regions[volume_region].parent;
+                if (region != nullptr && !SupportRemoval::is_fill(*range.volume_regions[volume_region].model_volume))
+                    region->collect_object_printing_extruders(*this->print(), extruders);
+            };
+            for (size_t i = 0; i < range.volume_regions.size(); ++i)
+                collect(range.volume_regions[i].region, int(i));
+            for (const PrintObjectRegions::PaintedRegion &painted : range.painted_regions)
+                collect(painted.region, painted.parent);
+            for (const PrintObjectRegions::FuzzySkinPaintedRegion &fuzzy : range.fuzzy_skin_painted_regions)
+                collect(fuzzy.region, fuzzy.parent_type == PrintObjectRegions::FuzzySkinPaintedRegion::ParentType::VolumeRegion ?
+                                          fuzzy.parent : range.painted_regions[fuzzy.parent].parent);
+        }
+    }
 
     const ModelObject* mo = this->model_object();
     for (const ModelVolume* mv : mo->volumes) {
+        if (!with_soluble_fills && SupportRemoval::is_fill(*mv))
+            continue;
         std::vector<int> volume_extruders = mv->get_extruders();
         for (int extruder : volume_extruders) {
             assert(extruder > 0);
@@ -5165,8 +5254,8 @@ void PrintObject::combine_infill()
         // Limit the number of combined layers to the maximum height allowed by this regions' nozzle.
         //FIXME limit the layer height to max_layer_height
         double nozzle_diameter = std::min(
-            nozzle_diameter_for_filament(this->print()->config(), region.config().sparse_infill_filament_id.value, this->print()->is_BBL_printer()),
-            nozzle_diameter_for_filament(this->print()->config(), region.config().internal_solid_filament_id.value, this->print()->is_BBL_printer()));
+            nozzle_diameter_for_filament(this->print()->config(), region.config().sparse_infill_filament_id.value, this->print()->filament_map_assigns_tools()),
+            nozzle_diameter_for_filament(this->print()->config(), region.config().internal_solid_filament_id.value, this->print()->filament_map_assigns_tools()));
         
         //Orca: Limit combination of infill to up to infill_combination_max_layer_height
         const double infill_combination_max_layer_height = region.config().infill_combination_max_layer_height.get_abs_value(nozzle_diameter);
@@ -5187,8 +5276,9 @@ void PrintObject::combine_infill()
                 // would exceed max layer height or max combined layer count.
                 // BBS: automatically calculate how many layers should be combined
                 if (current_height + layer->height >= nozzle_diameter + EPSILON) {
-                    // Append combination to lower layer.
-                    combine[layer_idx - 1] = num_layers;
+                    // Append combination to lower layer (none for the first object layer above a raft).
+                    if (layer_idx > 0)
+                        combine[layer_idx - 1] = num_layers;
                     current_height = 0.;
                     num_layers = 0;
                 }
@@ -5201,11 +5291,12 @@ void PrintObject::combine_infill()
         }
 
         // loop through layers to which we have assigned layers to combine
-        for (size_t layer_idx = 0; layer_idx < m_layers.size(); ++ layer_idx) {
+        // Every layer belongs to one combination only, so the combinations are independent.
+        tbb::parallel_for(size_t(0), m_layers.size(), [this, &combine, region_id, surface_type, infill_pattern](size_t layer_idx) {
             m_print->throw_if_canceled();
             size_t num_layers = combine[layer_idx];
 			if (num_layers <= 1)
-                continue;
+                return;
             // Get all the LayerRegion objects to be combined.
             std::vector<LayerRegion*> layerms;
             layerms.reserve(num_layers);
@@ -5223,7 +5314,7 @@ void PrintObject::combine_infill()
                     [area_threshold](const ExPolygon &expoly) { return expoly.area() <= area_threshold; }),
                     intersection.end());
             if (intersection.empty())
-                continue;
+                return;
 //            Slic3r::debugf "  combining %d %s regions from layers %d-%d\n",
 //                scalar(@$intersection),
 //                ($type == stInternal ? 'internal' : 'internal-solid'),
@@ -5265,7 +5356,7 @@ void PrintObject::combine_infill()
                         stInternalVoid);
                 }
             }
-        }
+        });
     }
 }
 
@@ -5681,9 +5772,11 @@ void PrintObject::project_and_append_custom_facets(
     const Transform3d object_trafo = this->trafo_sliced();
     for (const ModelVolume* mv : this->model_object()->volumes)
         if (mv->is_model_part()) {
-            const indexed_triangle_set custom_facets = seam
-                    ? mv->seam_facets.get_facets_strict(*mv, type)
-                    : mv->supported_facets.get_facets_strict(*mv, type);
+            const FacetsAnnotation &annotation = seam ? mv->seam_facets : mv->supported_facets;
+            // Without paint there are neither enforcers nor blockers, and no need to prepare the mesh for painting.
+            if (annotation.empty())
+                continue;
+            const indexed_triangle_set custom_facets = annotation.get_facets_strict(*mv, type);
             if (! custom_facets.indices.empty()) {
                 if (seam)
                     project_triangles_to_slabs(this->layers(), custom_facets,

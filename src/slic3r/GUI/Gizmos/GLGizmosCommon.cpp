@@ -233,22 +233,15 @@ void Raycaster::on_update()
     if (mo == nullptr)
         return;
 
-    std::vector<const TriangleMesh*> meshes;
-    const std::vector<ModelVolume*>& mvs = mo->volumes;
-    for (const ModelVolume* mv : mvs) {
-        if (m_only_support_model_part) {
-            if (mv->is_model_part()) {
-                meshes.push_back(&mv->mesh());
-            }
-        } else {
-            meshes.push_back(&mv->mesh());
-        }
-    }
+    std::vector<std::shared_ptr<const TriangleMesh>> meshes;
+    for (const ModelVolume *volume : mo->volumes)
+        if (!m_only_support_model_part || volume->is_model_part())
+            meshes.emplace_back(volume->mesh_ptr());
 
     if (meshes != m_old_meshes) {
         m_raycasters.clear();
-        for (const TriangleMesh* mesh : meshes)
-            m_raycasters.emplace_back(new MeshRaycaster(std::make_shared<const TriangleMesh>(*mesh)));
+        for (const auto &mesh : meshes)
+            m_raycasters.push_back(std::make_shared<MeshRaycaster>(mesh));
         m_old_meshes = meshes;
     }
 }
@@ -293,8 +286,10 @@ void ObjectClipper::on_update()
         }
         m_old_meshes = std::move(meshes);
 
-        m_active_inst_bb_radius =
-            mo->instance_bounding_box(get_pool()->selection_info()->get_active_instance()).radius();
+        // ORCA No instance is the active one while several instances of the object are selected,
+        // as they are when the selection changes with the gizmo open, before it is closed for that.
+        if (const int active_inst = get_pool()->selection_info()->get_active_instance(); active_inst >= 0)
+            m_active_inst_bb_radius = mo->instance_bounding_box(active_inst).radius();
     }
 }
 

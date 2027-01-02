@@ -129,6 +129,13 @@ public:
     Vec3d&       get_position() { return m_pos; }
     void        set_position(const Vec3d& in) { m_pos = in; }
     double      get_zhop() const { return m_lifted; }
+    // The caller has already moved to clearance Z. Consume a deferred hop
+    // and keep the existing clearance until the next travel has completed.
+    void        adopt_travel_lift(double nominal_z) {
+        assert(m_pos.z() >= nominal_z);
+        m_to_lift = 0.;
+        m_lifted = m_pos.z() - nominal_z;
+    }
 
     //BBS: set offset for gcode writer
     void set_xy_offset(double x, double y) { m_x_offset = x; m_y_offset = y; }
@@ -142,6 +149,8 @@ public:
     std::string set_fan(unsigned int speed) const;
     //BBS: set additional fan speed for BBS machine only
     static std::string set_additional_fan(unsigned int speed);
+    // Sets the second auxiliary fan to the same speed as well (sync_auxiliary_fan_to_second_fan).
+    static std::string set_additional_fan(unsigned int speed, bool sync_second_fan);
     static std::string set_exhaust_fan(int speed);
     //BBS
     void set_object_start_str(std::string start_string) { m_gcode_label_objects_start = start_string; }

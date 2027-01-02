@@ -273,6 +273,10 @@ set(SLIC3R_GUI_SOURCES
     GUI/format.hpp
     GUI/GCodeViewer.cpp
     GUI/GCodeViewer.hpp
+    GUI/SupportEngineering.cpp
+    GUI/SupportEngineering.hpp
+    GUI/SupportReview.cpp
+    GUI/SupportReview.hpp
     GUI/Gizmos/GizmoObjectManipulation.cpp
     GUI/Gizmos/GizmoObjectManipulation.hpp
     GUI/Gizmos/GLGizmoAssembly.cpp
@@ -297,6 +301,8 @@ set(SLIC3R_GUI_SOURCES
     GUI/Gizmos/GLGizmoMeasure.hpp
     GUI/Gizmos/GLGizmoMeshBoolean.cpp
     GUI/Gizmos/GLGizmoMeshBoolean.hpp
+    GUI/Gizmos/GLGizmoMmuViewportRegion.cpp
+    GUI/Gizmos/GLGizmoMmuRegionSelection.cpp
     GUI/Gizmos/GLGizmoMmuSegmentation.cpp
     GUI/Gizmos/GLGizmoMmuSegmentation.hpp
     GUI/Gizmos/GLGizmoMove.cpp
@@ -472,6 +478,10 @@ set(SLIC3R_GUI_SOURCES
     GUI/KBShortcutsDialog.hpp
     GUI/KeyChord.cpp
     GUI/KeyChord.hpp
+    GUI/LaneFeedsDialog.cpp
+    GUI/LaneFeedsDialog.hpp
+    GUI/LaneFeedsModel.cpp
+    GUI/LaneFeedsModel.hpp
     GUI/Lazy.cpp
     GUI/Lazy.hpp
     GUI/LazyPage.cpp
@@ -720,6 +730,8 @@ set(SLIC3R_GUI_SOURCES
     GUI/Widgets/CheckList.hpp
     GUI/Widgets/ComboBox.cpp
     GUI/Widgets/ComboBox.hpp
+    GUI/Widgets/ConnectionLines.cpp
+    GUI/Widgets/ConnectionLines.hpp
     GUI/Widgets/DialogButtons.cpp
     GUI/Widgets/DialogButtons.hpp
     GUI/Widgets/DropDown.cpp
@@ -916,6 +928,7 @@ set(SLIC3R_GUI_SOURCES
     Utils/FontConfigHelp.hpp
     Utils/HexFile.cpp
     Utils/HexFile.hpp
+    Utils/ExitGate.hpp
     Utils/Http.cpp
     Utils/Http.hpp
     Utils/InstanceID.cpp

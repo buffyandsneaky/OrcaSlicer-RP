@@ -526,24 +526,30 @@ void set_log_path_and_level(const std::string& file, unsigned int level)
 
 	//BBS log file at C:\\Users\\[yourname]\\AppData\\Roaming\\OrcaSlicer\\log\\[log_filename].log
 	auto log_folder = boost::filesystem::path(g_data_dir) / "log";
-	if (!boost::filesystem::exists(log_folder)) {
-		boost::filesystem::create_directory(log_folder);
+	boost::system::error_code log_folder_ec;
+	if (!boost::filesystem::exists(log_folder, log_folder_ec)) {
+		boost::filesystem::create_directories(log_folder, log_folder_ec);
 	}
-	auto full_path = (log_folder / file).make_preferred();
-
-	g_log_sink = boost::log::add_file_log(
-		keywords::file_name = full_path.string() + ".%N",
-		keywords::rotation_size = 100 * 1024 * 1024,
-		keywords::format =
-		(
-			expr::stream
-			<< "[" << expr::attr< logging::trivial::severity_level >("Severity") << "]\t"
-			<< expr::format_date_time< boost::posix_time::ptime >("TimeStamp", "%Y-%m-%d %H:%M:%S.%f")
-			<<"[Thread " << expr::attr<attrs::current_thread_id::value_type>("ThreadID") << "]"
-			<< ":" << expr::smessage
-		),
-		keywords::auto_flush = true
-	);
+	if (log_folder_ec) {
+		BOOST_LOG_TRIVIAL(error) << "cannot create the log directory " << log_folder.string() << ": " << log_folder_ec.message();
+	} else {
+		auto full_path = (log_folder / file).make_preferred();
+		g_log_sink = boost::log::add_file_log(
+			keywords::file_name = full_path.string() + ".%N",
+			keywords::rotation_size = 100 * 1024 * 1024,
+			keywords::format =
+			(
+				expr::stream
+				<< "[" << expr::attr< logging::trivial::severity_level >("Severity") << "]\t"
+				<< expr::format_date_time< boost::posix_time::ptime >("TimeStamp", "%Y-%m-%d %H:%M:%S.%f")
+				<<"[Thread " << expr::attr<attrs::current_thread_id::value_type>("ThreadID") << "]"
+				<< ":" << expr::smessage
+			),
+			keywords::auto_flush = true
+		);
+		// Drop a record the file cannot take instead of throwing out of the logging call.
+		g_log_sink->set_exception_handler([] {});
+	}
 
 	shutdown_console_logging();
 
@@ -560,6 +566,7 @@ void set_log_path_and_level(const std::string& file, unsigned int level)
 		<<"[Thread " << expr::attr<attrs::current_thread_id::value_type>("ThreadID") << "]"
 		<< ": " << expr::smessage
 	);
+	g_console_log_sink->set_exception_handler([] {});
 	boost::log::core::get()->add_sink(g_console_log_sink);
 #endif
 
@@ -1936,6 +1943,31 @@ std::string log_memory_info(bool ignore_loglevel)
 #endif
     }
     return out;
+}
+
+// Memory which can be used without paging, or 0 if that is unknown.
+size_t available_work_memory()
+{
+#if defined(_WIN32)
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status))
+        return size_t((std::min)(status.ullAvailPhys, status.ullAvailPageFile));
+#elif defined(__APPLE__)
+    vm_statistics64_data_t stats{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    const auto host = mach_host_self();
+    const auto rc = host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&stats), &count);
+    mach_port_deallocate(mach_task_self(), host);
+    if (rc == KERN_SUCCESS)
+        return (size_t(stats.free_count) + stats.inactive_count) * vm_page_size;
+#elif defined(_SC_AVPHYS_PAGES) && defined(_SC_PAGESIZE)
+    const long pages = sysconf(_SC_AVPHYS_PAGES);
+    const long page_size = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && page_size > 0)
+        return size_t(pages) * size_t(page_size);
+#endif
+    return 0;
 }
 
 // Returns the size of physical memory (RAM) in bytes.

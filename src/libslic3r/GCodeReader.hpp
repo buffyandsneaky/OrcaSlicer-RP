@@ -132,13 +132,48 @@ public:
     void parse_buffer(const std::string &buffer)
         { this->parse_buffer(buffer, [](GCodeReader&, const GCodeReader::GCodeLine&){}); }
 
+    // What a command does to the position kept by the reader.
+    enum class Motion : uint8_t { None, Move, SetPosition, Absolute, Relative };
+
+    // A line of a buffer with its command and axes found, but not yet applied to any reader.
+    struct DecodedLine {
+        size_t      begin{ 0 };
+        uint32_t    length{ 0 };        // up to the line end, including the comment
+        uint32_t    mask{ 0 };
+        double      axis[NUM_AXES]{};
+        Motion      motion{ Motion::None };
+    };
+    typedef std::vector<DecodedLine> DecodedLines;
+
+    // Finding the lines and their numbers needs no reader state. Several buffers may be decoded at the same time,
+    // then passed in their order to parse_buffer(), which behaves like parse_buffer() without the decoded lines.
+    static void decode_buffer(const std::string &buffer, DecodedLines &lines);
+
+    template<typename Callback>
+    void parse_buffer(const std::string &buffer, const DecodedLines &lines, Callback callback)
+    {
+        GCodeLine gline;
+        m_parsing = true;
+        for (const DecodedLine &line : lines) {
+            if (! m_parsing)
+                break;
+            gline.m_raw.assign(buffer, line.begin, line.length);
+            gline.m_mask = line.mask;
+            memcpy(gline.m_axis, line.axis, sizeof(gline.m_axis));
+            if (gline.has(E) && m_use_relative_e_distances)
+                m_position[E] = 0;
+            callback(*this, gline);
+            this->update_coordinates(gline, line.motion);
+        }
+    }
+
     template<typename Callback>
     const char* parse_line(const char *ptr, const char *end, GCodeLine &gline, Callback &callback)
     {
         std::pair<const char*, const char*> cmd;
         const char *line_end = parse_line_internal(ptr, end, gline, cmd);
         callback(*this, gline);
-        update_coordinates(gline, cmd);
+        update_coordinates(gline, motion(cmd));
         return line_end;
     }
 
@@ -189,7 +224,14 @@ private:
     bool        parse_file_internal(const std::string &filename, ParseLineCallback parse_line_callback, LineEndCallback line_end_callback);
 
     const char* parse_line_internal(const char *ptr, const char *end, GCodeLine &gline, std::pair<const char*, const char*> &command);
-    void        update_coordinates(GCodeLine &gline, std::pair<const char*, const char*> &command);
+    // Reads the command and the axes of a line into mask and axis, which have to be zero. Returns the end of the line.
+    static const char* decode_line(const char *ptr, const char *end, uint32_t &mask, double *axis, std::pair<const char*, const char*> &command);
+    // Skips one line end.
+    static const char* skip_line_end(const char *c);
+    static Motion      motion(const std::pair<const char*, const char*> &command);
+    // Decodes the lines of a part of a file, which follows file_pos bytes. Collects the positions after the line ends.
+    static void        decode_file_lines(const std::string &text, size_t begin, size_t end, size_t file_pos, DecodedLines &lines, std::vector<size_t> &ends);
+    void               update_coordinates(const GCodeLine &gline, Motion motion);
 
     static bool         is_whitespace(char c)           { return c == ' ' || c == '\t'; }
     static bool         is_end_of_line(char c)          { return c == '\r' || c == '\n' || c == 0; }

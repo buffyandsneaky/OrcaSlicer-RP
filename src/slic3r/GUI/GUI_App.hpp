@@ -462,6 +462,8 @@ public:
     // Milliseconds since the last mouse or keyboard event the app processed, or main window resize.
     int  input_idle_ms() const;
     int  FilterEvent(wxEvent& event) override;
+    // Drops the command events that arrive for the application itself while it closes.
+    bool ProcessEvent(wxEvent& event) override;
     // The Preferences "Default page" choice, stored as its index: 0 Home, 1 Prepare.
     bool starts_on_prepare() const;
     std::string logo_name() const { return is_editor() ? "OrcaSlicer" : "OrcaSlicer-gcodeviewer"; }
@@ -580,7 +582,9 @@ public:
     void            import_zip(wxWindow* parent, wxString& input_file) const;
     void            load_gcode(wxWindow* parent, wxString& input_file) const;
 
-    wxString        transition_tridid(int trid_id) const;
+    // Label of an AMS tray id. obj is the printer the tray belongs to, null if there is none: on a
+    // direct-connected rack the rack's own feeds are labelled by the hotend they feed.
+    wxString        transition_tridid(int trid_id, const MachineObject* obj) const;
     void            ShowUserGuide();
     void            ShowDownNetPluginDlg();
     void            ShowUserLogin(bool show = true, const std::string& provider = ORCA_CLOUD_PROVIDER);

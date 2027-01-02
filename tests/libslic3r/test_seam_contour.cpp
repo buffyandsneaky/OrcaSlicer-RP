@@ -398,3 +398,21 @@ TEST_CASE("Contour continuation respects the caller radius across cached queries
     CHECK(resolver.resolve(0, 0, 2, 1).outcome == Outcome::None);
     CHECK(resolver.resolve(0, 0, 2, 1, 2.4).outcome == Outcome::Unique);
 }
+
+TEST_CASE("Long outlines continue on the same contour from every part of the outline", "[SeamContour]") {
+    // More points than one block of edges, with a last block of any fill, and starts beside every block border.
+    const size_t count = GENERATE(63, 64, 65, 1000, 2017);
+    const auto layer = [count](double shrink) {
+        return std::vector<Contour>{circle(10.0 - shrink, 0.0, false, count), circle(8.0 + shrink, 0.0, true, count),
+                                    circle(5.0 - shrink, 0.0, false, count), circle(10.0 - shrink, 21.0, false, count)};
+    };
+    const Resolver resolver(Layers{layer(0.0), layer(0.15)});
+    for (size_t contour = 0; contour < 4; ++contour)
+        for (size_t block = 0; block * EdgeBlock::size < count; ++block)
+            for (const size_t vertex : {block * EdgeBlock::size, std::min(count, (block + 1) * EdgeBlock::size) - 1})
+                for (const int direction : {1, -1}) {
+                    const auto result = resolver.resolve(direction == 1 ? 0 : 1, contour, vertex, direction);
+                    REQUIRE(result.outcome == Outcome::Unique);
+                    REQUIRE(result.contours == std::vector<size_t>{contour});
+                }
+}

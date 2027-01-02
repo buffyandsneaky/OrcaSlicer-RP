@@ -3,6 +3,8 @@
 
 #include <cstddef>
 #include <limits>
+#include <array>
+#include <functional>
 #include <cmath>
 #include <cassert>
 #include <memory>
@@ -118,11 +120,19 @@ public:
     hit_result filter_hits(const std::vector<AABBMesh::hit_result>& obj_hits) const;
 #endif
 
+    // Visit candidate faces intersecting six inward-facing mesh-space half spaces.
+    void visit_frustum(const std::array<Vec4d, 6> &planes, const std::function<void(size_t)> &visit) const;
+
+    // Closest eligible surface strictly before max_t. Shared edges participate in picking.
+    hit_result query_paint_surface(const Vec3d &origin, const Vec3d &direction, double max_t,
+                                   const std::function<bool(size_t, const Vec3d &)> &eligible) const;
+
     // Casting a ray on the mesh, returns the distance where the hit occures.
     hit_result query_ray_hit(const Vec3d &s, const Vec3d &dir) const;
     
     // Casts a ray on the mesh and returns all hits
-    std::vector<hit_result> query_ray_hits(const Vec3d &s, const Vec3d &dir) const;
+    // Keep equal-depth faces when the caller filters hits by individual face ID.
+    std::vector<hit_result> query_ray_hits(const Vec3d &s, const Vec3d &dir, bool keep_coincident = false) const;
 
     double squared_distance(const Vec3d& p, int& i, Vec3d& c) const;
     inline double squared_distance(const Vec3d &p) const

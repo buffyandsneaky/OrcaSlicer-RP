@@ -1,9 +1,13 @@
+#include <system_error>
+#include <charconv>
+#include <cmath>
 #include "../libslic3r.h"
 #include "../Exception.hpp"
 #include "../IMEXHelpers.hpp"
 #include "../Model.hpp"
 #include "../Preset.hpp"
 #include "../Utils.hpp"
+#include "../Workload.hpp"
 #include "../LocalesUtils.hpp"
 #include "../Machine.hpp"
 #include "../FilamentMixer.hpp"
@@ -31,6 +35,7 @@
 #include <boost/assert/source_location.hpp>
 #include <ios>
 #include <cstring>
+#include <admesh/stl.h>
 #include <boost/spirit/home/qi/parse.hpp>
 #include <boost/spirit/home/qi/numeric/int.hpp>
 #include <cstdlib>
@@ -41,6 +46,7 @@
 #include <cassert>
 #include <boost/optional/optional.hpp>
 #include <istream>
+#include <iterator>
 #include <functional>
 #include <boost/algorithm/string/find.hpp>
 #include <cstdio>
@@ -106,12 +112,17 @@ namespace pt = boost::property_tree;
 
 #include <tbb/blocked_range.h>
 #include <tbb/parallel_for.h>
+#include <tbb/parallel_invoke.h>
 #include <tbb/parallel_reduce.h>
+#include <tbb/task_arena.h>
+#include <tbb/task_group.h>
 
 #include <expat.h>
 #include <Eigen/Dense>
 #include "miniz_extension.hpp"
 #include "nlohmann/json.hpp"
+#include "PlainXml.hpp"
+#include "ZipBlock.hpp"
 
 #include "TextConfiguration.hpp"
 #include "EmbossShape.hpp"
@@ -289,6 +300,9 @@ static constexpr const char *FILAMENT_USED_FOR_OBJECT = "used_for_object";
 static constexpr const char *FILAMENT_NOZZLE_GROUP_ID_TAG = "group_id";
 static constexpr const char *FILAMENT_NOZZLE_DIAMETER_TAG = "nozzle_diameter";
 static constexpr const char *FILAMENT_NOZZLE_VOLUME_TYPE_TAG = "volume_type";
+static constexpr const char *FILAMENT_DIRECTLY_USED_ATTR = "directly_used";
+static constexpr const char *FILAMENT_TOTAL_LOAD_TIME_TAG = "total_load_time";
+static constexpr const char *FILAMENT_TOTAL_UNLOAD_TIME_TAG = "total_unload_time";
 static constexpr const char *NOZZLE_TAG = "nozzle";
 static constexpr const char *FILAMENT_TRAY_INFO_ID_TAG     = "tray_info_idx";
 static constexpr const char *LAYER_FILAMENT_LISTS_TAG      = "layer_filament_lists";
@@ -423,6 +437,9 @@ static constexpr const char* SUPPORT_USED_ATTR = "support_used";
 static constexpr const char* LABEL_OBJECT_ENABLED_ATTR = "label_object_enabled";
 static constexpr const char* ENABLE_FILAMENT_DYNAMIC_MAP_ATTR = "enable_filament_dynamic_map";
 static constexpr const char* HAS_FILAMENT_SWITCHER_ATTR = "has_filament_switcher";
+static constexpr const char* PAUSE_COUNT_ATTR = "pause_count";
+static constexpr const char* SUPPORT_MATERIAL_ON_WIPE_TOWER_ATTR = "support_material_on_wipe_tower";
+static constexpr const char* MULTI_NOZZLE_DIAMETER_MODE_ATTR = "multi_nozzle_diameter_mode";
 static constexpr const char* SKIPPED_ATTR = "skipped";
 
 static constexpr const char* OBJECT_TYPE = "object";
@@ -562,12 +579,17 @@ float bbs_get_attribute_value_float(const char** attributes, unsigned int attrib
     return value;
 }
 
-int bbs_get_attribute_value_int(const char** attributes, unsigned int attributes_size, const char* attribute_key)
+static int bbs_parse_int(const char *text)
 {
     int value = 0;
-    if (const char *text = bbs_get_attribute_value_charptr(attributes, attributes_size, attribute_key); text != nullptr)
+    if (text != nullptr)
         boost::spirit::qi::parse(text, text + strlen(text), boost::spirit::qi::int_, value);
     return value;
+}
+
+int bbs_get_attribute_value_int(const char** attributes, unsigned int attributes_size, const char* attribute_key)
+{
+    return bbs_parse_int(bbs_get_attribute_value_charptr(attributes, attributes_size, attribute_key));
 }
 
 bool bbs_get_attribute_value_bool(const char** attributes, unsigned int attributes_size, const char* attribute_key)
@@ -743,6 +765,10 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
 {
     if (!result) return;
 
+    // Pauses in the sliced G-code, written to slice_info as pause_count (Bambu Studio does the same).
+    pause_count = int(std::count_if(result->custom_gcode_per_print_z.begin(), result->custom_gcode_per_print_z.end(),
+                                    [](const CustomGCode::Item &item) { return item.type == CustomGCode::PausePrint; }));
+
     PrintEstimatedStatistics &ps                            = result->print_statistics;
     std::vector<float>        m_filament_diameters          = result->filament_diameters;
     std::vector<float>        m_filament_densities          = result->filament_densities;
@@ -761,6 +787,12 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         info.id = it->first;
         info.used_g = used_filament_g;
         info.used_m = used_filament_m;
+        // Per-filament load and unload time and direct use, as Bambu Studio writes them into slice_info.
+        if (auto load_it = ps.load_time_per_filament.find(it->first); load_it != ps.load_time_per_filament.end())
+            info.total_load_time = load_it->second;
+        if (auto unload_it = ps.unload_time_per_filament.find(it->first); unload_it != ps.unload_time_per_filament.end())
+            info.total_unload_time = unload_it->second;
+        info.directly_used = true;
 
         // Stamp each filament's logical-nozzle assignment onto the saved 3mf so the device/monitor can
         // reconstruct it. This block runs for every print: reorder_extruders_for_minimum_flush_volume
@@ -865,16 +897,95 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         {
             std::vector<Vec3f> vertices;
             std::vector<Vec3i32> triangles;
-            std::vector<std::string> custom_supports;
-            std::vector<std::string> custom_seam;
-            std::vector<std::string> mmu_segmentation;
-            std::vector<std::string> fuzzy_skin;
+            // Store only present attributes. Triangle IDs stay in file order even
+            // when an unpainted run precedes the first painted face.
+            using FaceValues = std::vector<std::pair<size_t, std::string>>;
+            FaceValues custom_supports, custom_seam, mmu_segmentation, fuzzy_skin, painted_modifier, face_properties;
             // One per texture displacement layer slot, indexed like `triangles` but stored only as far as the
             // slot's last painted triangle: empty when the slot has no paint, which is nearly every file.
             std::vector<std::string> texture_displacement[TEXTURE_DISPLACEMENT_MAX_LAYERS];
-            std::vector<std::string> painted_modifier;
-            // BBS
-            std::vector<std::string> face_properties;
+            void append_triangle(const char **attrs, unsigned int count)
+            {
+                const size_t index = triangles.size();
+                // Writers normally put the indices first. Skip only those verified pairs when scanning paint.
+                if (count >= 6 && std::strcmp(attrs[0], V1_ATTR) == 0 && std::strcmp(attrs[2], V2_ATTR) == 0 &&
+                    std::strcmp(attrs[4], V3_ATTR) == 0) {
+                    triangles.emplace_back(bbs_parse_int(attrs[1]), bbs_parse_int(attrs[3]), bbs_parse_int(attrs[5]));
+                    attrs += 6;
+                    count -= 6;
+                    if (count == 0)
+                        return;
+                    if (count == 2 && std::strcmp(attrs[0], MMU_SEGMENTATION_ATTR) == 0) {
+                        if (*attrs[1])
+                            mmu_segmentation.emplace_back(index, attrs[1]);
+                        return;
+                    }
+                } else {
+                    triangles.emplace_back(bbs_get_attribute_value_int(attrs, count, V1_ATTR),
+                                           bbs_get_attribute_value_int(attrs, count, V2_ATTR),
+                                           bbs_get_attribute_value_int(attrs, count, V3_ATTR));
+                }
+                auto collect = [&](FaceValues &values, const char *key) {
+                    if (const char *text = bbs_get_attribute_value_charptr(attrs, count, key); text && *text)
+                        values.emplace_back(index, text);
+                };
+                collect(custom_supports, CUSTOM_SUPPORTS_ATTR);
+                collect(custom_seam, CUSTOM_SEAM_ATTR);
+                collect(mmu_segmentation, MMU_SEGMENTATION_ATTR);
+                collect(fuzzy_skin, CUSTOM_FUZZY_SKIN_ATTR);
+                collect(painted_modifier, PAINTED_MODIFIER_ATTR);
+                collect(face_properties, FACE_PROPERTY_ATTR);
+                for (int slot = 0; slot < int(TEXTURE_DISPLACEMENT_MAX_LAYERS); ++slot)
+                    if (const char *paint = bbs_get_attribute_value_charptr(attrs, count, TEXTURE_DISPLACEMENT_ATTRS[slot])) {
+                        auto &mask = texture_displacement[slot];
+                        mask.resize(triangles.size());
+                        mask.back() = paint;
+                    }
+            }
+
+            // Adds elements read separately, which are the next ones of the file.
+            void append(Geometry &&next)
+            {
+                const size_t first = triangles.size();
+                vertices.insert(vertices.end(), next.vertices.begin(), next.vertices.end());
+                triangles.insert(triangles.end(), next.triangles.begin(), next.triangles.end());
+                const auto append_values = [first](FaceValues &dst, FaceValues &src) {
+                    for (auto &entry : src)
+                        dst.emplace_back(first + entry.first, std::move(entry.second));
+                };
+                append_values(custom_supports, next.custom_supports);
+                append_values(custom_seam, next.custom_seam);
+                append_values(mmu_segmentation, next.mmu_segmentation);
+                append_values(fuzzy_skin, next.fuzzy_skin);
+                append_values(painted_modifier, next.painted_modifier);
+                append_values(face_properties, next.face_properties);
+                for (int slot = 0; slot < int(TEXTURE_DISPLACEMENT_MAX_LAYERS); ++slot)
+                    if (std::vector<std::string> &src = next.texture_displacement[slot]; !src.empty()) {
+                        std::vector<std::string> &dst = texture_displacement[slot];
+                        dst.resize(first);
+                        dst.insert(dst.end(), std::make_move_iterator(src.begin()), std::make_move_iterator(src.end()));
+                    }
+            }
+
+            static void restore(const FaceValues &values, FacetsAnnotation &facets, size_t first, size_t count)
+            {
+                const auto by_id = [](const auto &entry, size_t id) { return entry.first < id; };
+                auto it = std::lower_bound(values.begin(), values.end(), first, by_id);
+                const auto end = std::lower_bound(it, values.end(), first + count, by_id);
+                if (it != end)
+                    facets.reserve(end - it);
+                for (; it != end; ++it)
+                    facets.set_triangle_from_string(it->first - first, it->second);
+            }
+
+            void restore_properties(indexed_triangle_set &its) const
+            {
+                FaceProperty normal;
+                normal.from_string({});
+                its.properties.assign(triangles.size(), normal);
+                for (const auto &entry : face_properties)
+                    its.properties[entry.first].from_string(entry.second);
+            }
 
             bool empty() { return vertices.empty() || triangles.empty(); }
 
@@ -884,6 +995,11 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                 std::swap(triangles, o.triangles);
                 std::swap(custom_supports, o.custom_supports);
                 std::swap(custom_seam, o.custom_seam);
+                std::swap(mmu_segmentation, o.mmu_segmentation);
+                std::swap(fuzzy_skin, o.fuzzy_skin);
+                std::swap(painted_modifier, o.painted_modifier);
+                std::swap(face_properties, o.face_properties);
+                std::swap(texture_displacement, o.texture_displacement);
             }
 
             void reset() {
@@ -896,7 +1012,185 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                 for (std::vector<std::string> &slot : texture_displacement)
                     slot.clear();
                 painted_modifier.clear();
+                face_properties.clear();
             }
+        };
+
+        // The <vertices> or <triangles> element which Expat has entered. Set and cleared by its handlers.
+        struct MeshSection
+        {
+            enum class Kind { None, Vertices, Triangles };
+            Kind      kind{ Kind::None };
+            XML_Index position{ 0 };        // of the start tag in the text passed to Expat
+            Geometry *geometry{ nullptr };  // null if there is no object to take the elements
+            float     unit_factor{ 1.f };
+        };
+
+        // Passes the text of a model to Expat, except for the plain elements directly at the start of <vertices> and
+        // <triangles>. Those are read on several threads and added in their order. The first element which is not
+        // plain and everything after it up to the next such section goes to Expat as before.
+        class ModelXmlStream
+        {
+        public:
+            ModelXmlStream(XML_Parser parser, MeshSection &section) : m_parser(parser), m_section(section) {}
+
+            // Returns false if Expat reports an error or has been stopped.
+            bool parse(const char *data, size_t size, bool last)
+            {
+                m_text.append(data, size);
+                size_t pos = 0;
+                while (m_in_section || pos < m_text.size()) {
+                    if (m_in_section) {
+                        bool more = false;
+                        pos = read_elements(pos, more);
+                        if (more && ! last)
+                            break;
+                        m_in_section = false;
+                    }
+                    size_t tag = 0;
+                    const size_t tag_end = find_section(pos, tag);
+                    if (tag_end == std::string::npos) {
+                        // Keep a tag cut by the end of the text.
+                        size_t end = m_text.size();
+                        if (const size_t cut = m_text.rfind('<'); ! last && cut != std::string::npos && cut >= pos && end - cut < 64 &&
+                                                                  m_text.find('>', cut) == std::string::npos)
+                            end = cut;
+                        if (! to_expat(pos, end, false))
+                            return false;
+                        pos = end;
+                        break;
+                    }
+                    const XML_Index tag_position = XML_Index(m_expat_bytes + (tag - pos));
+                    m_section.kind = MeshSection::Kind::None;
+                    if (! to_expat(pos, tag_end, false))
+                        return false;
+                    pos = tag_end;
+                    // Otherwise the text only looked like a tag, for example in a comment.
+                    m_in_section = m_section.kind != MeshSection::Kind::None && m_section.position == tag_position;
+                }
+                m_text.erase(0, pos);
+                return ! last || XML_Parse(m_parser, "", 0, 1) != 0;
+            }
+
+            // Line numbers of Expat do not count these.
+            size_t skipped_lines() const { return m_skipped_lines; }
+
+        private:
+            struct Piece
+            {
+                Geometry geometry;
+                size_t   stop{ 0 };
+                size_t   lines{ 0 };
+                bool     cut{ false };
+            };
+
+            bool to_expat(size_t begin, size_t end, bool last)
+            {
+                m_expat_bytes += end - begin;
+                return begin == end || XML_Parse(m_parser, m_text.data() + begin, int(end - begin), last) != 0;
+            }
+
+            // Returns the end of the next complete start tag of a section and its begin in tag.
+            size_t find_section(size_t pos, size_t &tag) const
+            {
+                for (size_t c = m_text.find('<', pos); c != std::string::npos; c = m_text.find('<', c + 1))
+                    for (const char *name : { VERTICES_TAG, TRIANGLES_TAG }) {
+                        const size_t name_end = c + 1 + strlen(name);
+                        if (name_end < m_text.size() && m_text.compare(c + 1, name_end - c - 1, name) == 0 &&
+                            (m_text[name_end] == '>' || PlainXmlElement::is_space(m_text[name_end]))) {
+                            tag = c;
+                            const size_t end = m_text.find('>', name_end);
+                            return end == std::string::npos ? end : end + 1;
+                        }
+                    }
+                return std::string::npos;
+            }
+
+            void read_piece(size_t begin, size_t end, bool final_piece, Piece &piece) const
+            {
+                const bool triangles = m_section.kind == MeshSection::Kind::Triangles;
+                char      *text      = const_cast<char*>(m_text.data());
+                char      *c         = text + begin;
+                PlainXmlElement element;
+                piece.stop = begin;
+                for (;;) {
+                    char *const space = c;
+                    c = PlainXmlElement::skip_space(c, text + end);
+                    piece.lines += std::count(space, c, '\n');
+                    piece.stop = c - text;
+                    if (c == text + end) {
+                        piece.cut = final_piece;
+                        return;
+                    }
+                    const PlainXmlElement::Result result = element.read(c, text + end, triangles ? TRIANGLE_TAG : VERTEX_TAG);
+                    if (result != PlainXmlElement::Result::Complete) {
+                        // Give up on an element of absurd size instead of collecting the rest of the file.
+                        piece.cut = final_piece && result == PlainXmlElement::Result::Incomplete && end - piece.stop < 16 * 1024 * 1024;
+                        return;
+                    }
+                    const char       **attributes = element.attributes();
+                    const unsigned int size       = element.size();
+                    bool               valid      = true;
+                    if (m_section.geometry == nullptr) {
+                        // Without an object to take them the elements are only checked.
+                    } else if (triangles)
+                        piece.geometry.append_triangle(attributes, size);
+                    else {
+                        const Vec3f v(m_section.unit_factor * bbs_get_attribute_value_float(attributes, size, X_ATTR),
+                                      m_section.unit_factor * bbs_get_attribute_value_float(attributes, size, Y_ATTR),
+                                      m_section.unit_factor * bbs_get_attribute_value_float(attributes, size, Z_ATTR));
+                        valid = v.allFinite();
+                        if (valid)
+                            piece.geometry.vertices.emplace_back(v);
+                    }
+                    // An earlier piece may turn out to end the plain elements, then this text goes to Expat.
+                    element.restore();
+                    // The handler of Expat refuses the file because of this vertex.
+                    if (!valid)
+                        return;
+                    piece.lines += std::count(text + piece.stop, c, '\n');
+                    piece.stop = c - text;
+                }
+            }
+
+            // Returns the end of the plain elements. more is set if the section may continue with the next text.
+            size_t read_elements(size_t pos, bool &more)
+            {
+                // '<' only occurs at the start of plain elements, which makes it a safe place to divide the text.
+                constexpr size_t piece_size = 32 * 1024;
+                std::vector<size_t> starts{ pos };
+                while (m_text.size() - starts.back() > piece_size) {
+                    const size_t next = m_text.find('<', starts.back() + piece_size);
+                    if (next == std::string::npos)
+                        break;
+                    starts.push_back(next);
+                }
+                starts.push_back(m_text.size());
+                std::vector<Piece> pieces(starts.size() - 1);
+                // Isolated, so that this thread does not pick up another model while it waits for its pieces.
+                tbb::this_task_arena::isolate([this, &starts, &pieces] {
+                    tbb::parallel_for(size_t(0), pieces.size(), [this, &starts, &pieces](size_t i) {
+                        read_piece(starts[i], starts[i + 1], i + 1 == pieces.size(), pieces[i]);
+                    });
+                });
+                for (size_t i = 0; i < pieces.size(); ++ i) {
+                    if (m_section.geometry != nullptr)
+                        m_section.geometry->append(std::move(pieces[i].geometry));
+                    m_skipped_lines += pieces[i].lines;
+                    pos  = pieces[i].stop;
+                    more = pieces[i].cut;
+                    if (pos != starts[i + 1])
+                        break;
+                }
+                return pos;
+            }
+
+            XML_Parser   m_parser;
+            MeshSection &m_section;
+            std::string  m_text;
+            size_t       m_expat_bytes{ 0 };
+            size_t       m_skipped_lines{ 0 };
+            bool         m_in_section{ false };
         };
 
         struct CurrentObject
@@ -1040,6 +1334,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         {
             IdToCurrentObjectMap object_list;
             CurrentObject *current_object{nullptr};
+            MeshSection mesh_section;
             std::string object_path;
             std::string zip_path;
             _BBS_3MF_Importer *top_importer{nullptr};
@@ -1049,7 +1344,6 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
 
             //local parsed datas
             std::string obj_curr_metadata_name;
-            std::string obj_curr_characters;
             float object_unit_factor;
             int object_current_color_group{-1};
             std::map<int, std::string> object_group_id_to_color;
@@ -1168,12 +1462,10 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
 
             void _handle_object_start_model_xml_element(const char* name, const char** attributes);
             void _handle_object_end_model_xml_element(const char* name);
-            void _handle_object_xml_characters(const XML_Char* s, int len);
 
             // callbacks to parse the .model file of an object
             static void XMLCALL _handle_object_start_model_xml_element(void* userData, const char* name, const char** attributes);
             static void XMLCALL _handle_object_end_model_xml_element(void* userData, const char* name);
-            static void XMLCALL _handle_object_xml_characters(void* userData, const XML_Char* s, int len);
         };
 
         // Version of the 3mf file
@@ -1215,6 +1507,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         Model* m_model;
         float m_unit_factor;
         CurrentObject* m_curr_object{nullptr};
+        MeshSection m_mesh_section;
         IdToCurrentObjectMap m_current_objects;
         IndexToPathMap       m_index_paths;
         IdToModelObjectMap m_objects;
@@ -2672,6 +2965,73 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         return true;
     }
 
+    // A dense single XML member used to serialize decompression and Expat
+    // on the same core. Only the read-ahead task touches the ZIP iterator.
+    // Keep callbacks, including progress and exception handling, on the caller.
+    static mz_bool extract_model_xml(mz_zip_archive &archive, const mz_zip_archive_file_stat &stat,
+                                     mz_file_write_func parse, void *opaque)
+    {
+        constexpr size_t chunk = 512 * 1024;
+        if (stat.m_method != MZ_DEFLATED || stat.m_uncomp_size < 4 * chunk ||
+            scratch_workers(tbb::this_task_arena::max_concurrency(), 2, chunk, available_work_memory()) < 2) {
+            // miniz is C. Signal a short write on parser failure so it can
+            // release its buffers, then propagate the original C++ exception.
+            struct Stream {
+                mz_file_write_func parse;
+                void *opaque;
+                std::exception_ptr error;
+            } stream{parse, opaque, {}};
+            auto write = [](void *ctx, mz_uint64 offset, const void *buf, size_t size) noexcept -> size_t {
+                auto &s = *static_cast<Stream *>(ctx);
+                try {
+                    return s.parse(s.opaque, offset, buf, size);
+                } catch (...) {
+                    s.error = std::current_exception();
+                    return 0;
+                }
+            };
+            const mz_bool ok = mz_zip_reader_extract_to_callback(&archive, stat.m_file_index, write, &stream, 0);
+            if (stream.error)
+                std::rethrow_exception(stream.error);
+            return ok;
+        }
+
+        using Reader = std::unique_ptr<mz_zip_reader_extract_iter_state, decltype(&mz_zip_reader_extract_iter_free)>;
+        Reader reader(mz_zip_reader_extract_iter_new(&archive, stat.m_file_index, 0), mz_zip_reader_extract_iter_free);
+        if (!reader)
+            return MZ_FALSE;
+
+        std::vector<char> buffers(2 * chunk);
+        char *current = buffers.data(), *next = current + chunk;
+        size_t count = mz_zip_reader_extract_iter_read(reader.get(), current, chunk);
+        mz_uint64 offset = 0;
+        tbb::task_group group;
+        while (count) {
+            if (count > stat.m_uncomp_size - offset)
+                return MZ_FALSE;
+            const bool more = offset + count < stat.m_uncomp_size;
+            size_t received = 0;
+            if (more)
+                group.run([&] { received = mz_zip_reader_extract_iter_read(reader.get(), next, chunk); });
+            size_t parsed;
+            try {
+                parsed = parse(opaque, offset, current, count);
+            } catch (...) {
+                if (more) group.wait();
+                throw;
+            }
+            if (more && group.wait() != tbb::complete)
+                return MZ_FALSE;
+            if (parsed != count)
+                return MZ_FALSE;
+            offset += count;
+            std::swap(current, next);
+            count = received;
+        }
+        // miniz checks the final decompressor status, exact size and CRC here.
+        return offset == stat.m_uncomp_size && mz_zip_reader_extract_iter_free(reader.release());
+    }
+
     bool _BBS_3MF_Importer::_extract_model_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat)
     {
         if (stat.m_uncomp_size == 0) {
@@ -2698,8 +3058,9 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             XML_Parser& parser;
             _BBS_3MF_Importer& importer;
             const mz_zip_archive_file_stat& stat;
+            ModelXmlStream stream;
 
-            CallbackData(XML_Parser& parser, _BBS_3MF_Importer& importer, const mz_zip_archive_file_stat& stat) : parser(parser), importer(importer), stat(stat) {}
+            CallbackData(XML_Parser& parser, _BBS_3MF_Importer& importer, const mz_zip_archive_file_stat& stat) : parser(parser), importer(importer), stat(stat), stream(parser, importer.m_mesh_section) {}
         };
 
         CallbackData data(m_xml_parser, *this, stat);
@@ -2710,15 +3071,15 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         {
             mz_file_write_func callback = [](void* pOpaque, mz_uint64 file_ofs, const void* pBuf, size_t n)->size_t {
                 CallbackData* data = (CallbackData*)pOpaque;
-                if (!XML_Parse(data->parser, (const char*)pBuf, (int)n, (file_ofs + n == data->stat.m_uncomp_size) ? 1 : 0) || data->importer.parse_error()) {
+                if (!data->stream.parse((const char*)pBuf, n, file_ofs + n == data->stat.m_uncomp_size) || data->importer.parse_error()) {
                     char error_buf[1024];
-                    ::snprintf(error_buf, 1024, "Error (%s) while parsing '%s' at line %d", data->importer.parse_error_message(), data->stat.m_filename, (int)XML_GetCurrentLineNumber(data->parser));
+                    ::snprintf(error_buf, 1024, "Error (%s) while parsing '%s' at line %d", data->importer.parse_error_message(), data->stat.m_filename, (int)(XML_GetCurrentLineNumber(data->parser) + data->stream.skipped_lines()));
                     throw Slic3r::FileIOError(error_buf);
                 }
                 return n;
             };
             void* opaque = &data;
-            res = mz_zip_reader_extract_to_callback(&archive, stat.m_file_index, callback, opaque, 0);
+            res = extract_model_xml(archive, stat, callback, opaque);
         }
         catch (const version_error& e)
         {
@@ -3581,7 +3942,11 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         bool res = true;
         unsigned int num_attributes = (unsigned int)XML_GetSpecifiedAttributeCount(m_xml_parser);
 
-        if (::strcmp(MODEL_TAG, name) == 0)
+        if (::strcmp(TRIANGLE_TAG, name) == 0)
+            res = _handle_start_triangle(attributes, num_attributes);
+        else if (::strcmp(VERTEX_TAG, name) == 0)
+            res = _handle_start_vertex(attributes, num_attributes);
+        else if (::strcmp(MODEL_TAG, name) == 0)
             res = _handle_start_model(attributes, num_attributes);
         else if (::strcmp(RESOURCES_TAG, name) == 0)
             res = _handle_start_resources(attributes, num_attributes);
@@ -3595,12 +3960,8 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             res = _handle_start_mesh(attributes, num_attributes);
         else if (::strcmp(VERTICES_TAG, name) == 0)
             res = _handle_start_vertices(attributes, num_attributes);
-        else if (::strcmp(VERTEX_TAG, name) == 0)
-            res = _handle_start_vertex(attributes, num_attributes);
         else if (::strcmp(TRIANGLES_TAG, name) == 0)
             res = _handle_start_triangles(attributes, num_attributes);
-        else if (::strcmp(TRIANGLE_TAG, name) == 0)
-            res = _handle_start_triangle(attributes, num_attributes);
         else if (::strcmp(COMPONENTS_TAG, name) == 0)
             res = _handle_start_components(attributes, num_attributes);
         else if (::strcmp(COMPONENT_TAG, name) == 0)
@@ -3623,7 +3984,11 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
 
         bool res = true;
 
-        if (::strcmp(MODEL_TAG, name) == 0)
+        if (::strcmp(TRIANGLE_TAG, name) == 0)
+            res = _handle_end_triangle();
+        else if (::strcmp(VERTEX_TAG, name) == 0)
+            res = _handle_end_vertex();
+        else if (::strcmp(MODEL_TAG, name) == 0)
             res = _handle_end_model();
         else if (::strcmp(RESOURCES_TAG, name) == 0)
             res = _handle_end_resources();
@@ -3637,12 +4002,8 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             res = _handle_end_mesh();
         else if (::strcmp(VERTICES_TAG, name) == 0)
             res = _handle_end_vertices();
-        else if (::strcmp(VERTEX_TAG, name) == 0)
-            res = _handle_end_vertex();
         else if (::strcmp(TRIANGLES_TAG, name) == 0)
             res = _handle_end_triangles();
-        else if (::strcmp(TRIANGLE_TAG, name) == 0)
-            res = _handle_end_triangle();
         else if (::strcmp(COMPONENTS_TAG, name) == 0)
             res = _handle_end_components();
         else if (::strcmp(COMPONENT_TAG, name) == 0)
@@ -3992,12 +4353,13 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         // reset current vertices
         if (m_curr_object)
             m_curr_object->geometry.vertices.clear();
+        m_mesh_section = { MeshSection::Kind::Vertices, XML_GetCurrentByteIndex(m_xml_parser), m_curr_object ? &m_curr_object->geometry : nullptr, m_unit_factor };
         return true;
     }
 
     bool _BBS_3MF_Importer::_handle_end_vertices()
     {
-        // do nothing
+        m_mesh_section.kind = MeshSection::Kind::None;
         return true;
     }
 
@@ -4031,46 +4393,20 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         // reset current triangles
         if (m_curr_object)
             m_curr_object->geometry.triangles.clear();
+        m_mesh_section = { MeshSection::Kind::Triangles, XML_GetCurrentByteIndex(m_xml_parser), m_curr_object ? &m_curr_object->geometry : nullptr, m_unit_factor };
         return true;
     }
 
     bool _BBS_3MF_Importer::_handle_end_triangles()
     {
-        // do nothing
+        m_mesh_section.kind = MeshSection::Kind::None;
         return true;
     }
 
     bool _BBS_3MF_Importer::_handle_start_triangle(const char** attributes, unsigned int num_attributes)
     {
-        // we are ignoring the following attributes:
-        // p1
-        // p2
-        // p3
-        // pid
-        // see specifications
-
-        // appends the triangle's vertices indices
-        // missing values are set equal to ZERO
-        if (m_curr_object) {
-            m_curr_object->geometry.triangles.emplace_back(
-                bbs_get_attribute_value_int(attributes, num_attributes, V1_ATTR),
-                bbs_get_attribute_value_int(attributes, num_attributes, V2_ATTR),
-                bbs_get_attribute_value_int(attributes, num_attributes, V3_ATTR));
-
-            m_curr_object->geometry.custom_supports.push_back(bbs_get_attribute_value_string(attributes, num_attributes, CUSTOM_SUPPORTS_ATTR));
-            m_curr_object->geometry.custom_seam.push_back(bbs_get_attribute_value_string(attributes, num_attributes, CUSTOM_SEAM_ATTR));
-            m_curr_object->geometry.mmu_segmentation.push_back(bbs_get_attribute_value_string(attributes, num_attributes, MMU_SEGMENTATION_ATTR));
-            m_curr_object->geometry.fuzzy_skin.push_back(bbs_get_attribute_value_string(attributes, num_attributes, CUSTOM_FUZZY_SKIN_ATTR));
-            for (int slot = 0; slot < int(TEXTURE_DISPLACEMENT_MAX_LAYERS); ++slot)
-                if (const char *paint = bbs_get_attribute_value_charptr(attributes, num_attributes, TEXTURE_DISPLACEMENT_ATTRS[slot])) {
-                    std::vector<std::string> &mask = m_curr_object->geometry.texture_displacement[slot];
-                    mask.resize(m_curr_object->geometry.triangles.size());
-                    mask.back() = paint;
-                }
-            m_curr_object->geometry.painted_modifier.push_back(bbs_get_attribute_value_string(attributes, num_attributes, PAINTED_MODIFIER_ATTR));
-            // BBS
-            m_curr_object->geometry.face_properties.push_back(bbs_get_attribute_value_string(attributes, num_attributes, FACE_PROPERTY_ATTR));
-        }
+        if (m_curr_object)
+            m_curr_object->geometry.append_triangle(attributes, num_attributes);
         return true;
     }
 
@@ -4274,7 +4610,8 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             ;
         }
         if (!m_curr_metadata_name.empty()) {
-            BOOST_LOG_TRIVIAL(info) << "load_3mf found metadata key = " << m_curr_metadata_name << ", value = " << xml_unescape(m_curr_characters);
+            if (m_curr_metadata_name.rfind("OrcaRP:Draft", 0) != 0)
+                BOOST_LOG_TRIVIAL(info) << "load_3mf found metadata key = " << m_curr_metadata_name << ", value = " << xml_unescape(m_curr_characters);
             model_info.metadata_items[m_curr_metadata_name] = xml_unescape(m_curr_characters);
         }
 
@@ -4891,6 +5228,13 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             filament_info.group_id = parse_int_list(group_id);
             filament_info.nozzle_diameter = string_to_double_decimal_point(nozzle_diameter);
             filament_info.nozzle_volume_type = volume_type;
+            std::string directly_used = bbs_get_attribute_value_string(attributes, num_attributes, FILAMENT_DIRECTLY_USED_ATTR);
+            if (!directly_used.empty())
+                std::istringstream(directly_used) >> std::boolalpha >> filament_info.directly_used;
+            std::string total_load_time   = bbs_get_attribute_value_string(attributes, num_attributes, FILAMENT_TOTAL_LOAD_TIME_TAG);
+            std::string total_unload_time = bbs_get_attribute_value_string(attributes, num_attributes, FILAMENT_TOTAL_UNLOAD_TIME_TAG);
+            filament_info.total_load_time   = atof(total_load_time.c_str());
+            filament_info.total_unload_time = atof(total_unload_time.c_str());
             m_curr_plater->slice_filaments_info.push_back(filament_info);
         }
         return true;
@@ -5237,6 +5581,71 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         return true;
     }
 
+    // The convex hull of a mesh after add_3mf_volume has centered it.
+    struct CenteredHull
+    {
+        Vec3d        center;
+        size_t       vertices_count{ 0 };
+        TriangleMesh mesh;
+    };
+
+    // Moves the vertices with the same arithmetic as TriangleMesh::translate, so the hull is the same to the last bit.
+    static CenteredHull make_centered_hull(const std::vector<Vec3f> &vertices)
+    {
+        indexed_triangle_set moved;
+        moved.vertices = vertices;
+        CenteredHull hull;
+        hull.center         = Slic3r::bounding_box(moved).center();
+        hull.vertices_count = vertices.size();
+        if (!hull.center.isApprox(Vec3d::Zero())) {
+            const Vec3f displacement(-float(hull.center.x()), -float(hull.center.y()), -float(hull.center.z()));
+            for (Vec3f &v : moved.vertices)
+                v += displacement;
+        }
+        hull.mesh = TriangleMesh(its_convex_hull(moved));
+        return hull;
+    }
+
+    // Qhull runs on one thread, but it only needs the vertices. A large mesh leaves it alone while the mesh itself is built.
+    static bool prepare_hull_alongside(ModelObject &object, size_t vertices_count)
+    {
+        // Small meshes are not worth a second copy of the vertices.
+        constexpr size_t min_vertices = 16384;
+        // The copy, the coordinates for Qhull and its own data.
+        constexpr size_t bytes_per_vertex = 256;
+        return vertices_count >= min_vertices && !(object.get_model() && object.get_model()->is_need_backup()) &&
+               tbb::this_task_arena::max_concurrency() > 1 && vertices_count <= available_work_memory() / 8 / bytes_per_vertex;
+    }
+
+    // add_volume normally computes a hull before centering. 3MF needs the hull of the final
+    // float coordinates. Center first so that the constructor builds that exact hull once.
+    static ModelVolume *add_3mf_volume(ModelObject &object, TriangleMesh &&mesh, std::optional<CenteredHull> &&hull = std::nullopt)
+    {
+        // A live backup may observe the volume inside add_volume. Preserve that publication order.
+        // Single triangles also need the explicit hull calculation skipped by the constructor.
+        if ((object.get_model() && object.get_model()->is_need_backup()) || mesh.facets_count() <= 1) {
+            ModelVolume *volume = object.add_volume(std::move(mesh));
+            volume->calculate_convex_hull();
+            return volume;
+        }
+
+        // Match ModelVolume::center_geometry_after_creation, including the shift for shared meshes.
+        const Vec3d shift = mesh.center();
+        const bool moved = !shift.isApprox(Vec3d::Zero());
+        if (moved) {
+            mesh.translate(-float(shift.x()), -float(shift.y()), -float(shift.z()));
+            mesh.set_init_shift(shift);
+        }
+        const bool   has_hull = hull && hull->center == shift && hull->vertices_count == mesh.its.vertices.size();
+        ModelVolume *volume   = has_hull ? object.add_volume(std::move(mesh), std::move(hull->mesh)) :
+                                           object.add_volume(std::move(mesh), ModelVolumeType::MODEL_PART, false);
+        if (moved)
+            volume->translate(shift);
+        volume->source.mesh_offset = shift;
+        object.invalidate_bounding_box();
+        return volume;
+    }
+
     bool _BBS_3MF_Importer::_generate_volumes_new(ModelObject& object, const std::vector<Component> &sub_objects, const ObjectMetadata::VolumeMetadataList& volumes, ConfigSubstitutionContext& config_substitutions)
     {
         if (!object.volumes.empty()) {
@@ -5348,16 +5757,20 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                         add_error("invalid (non-finite) vertex in object " + std::to_string(sub_object->id));
                         return false;
                     }
-                its.vertices.assign(sub_object->geometry.vertices.begin(), sub_object->geometry.vertices.end());
+                TriangleMesh                triangle_mesh;
+                std::optional<CenteredHull> hull;
+                const auto build_mesh = [&]() {
+                    its.vertices.assign(sub_object->geometry.vertices.begin(), sub_object->geometry.vertices.end());
 
-                // BBS
-                for (const std::string& prop_str : sub_object->geometry.face_properties) {
-                    FaceProperty face_prop;
-                    face_prop.from_string(prop_str);
-                    its.properties.push_back(face_prop);
-                }
+                    // BBS
+                    sub_object->geometry.restore_properties(its);
 
-                TriangleMesh triangle_mesh(std::move(its), volume_data->mesh_stats);
+                    triangle_mesh = TriangleMesh(std::move(its), volume_data->mesh_stats);
+                };
+                if (prepare_hull_alongside(object, sub_object->geometry.vertices.size()))
+                    tbb::parallel_invoke(build_mesh, [&]() { hull = make_centered_hull(sub_object->geometry.vertices); });
+                else
+                    build_mesh();
 
                 // BBS: no need to multiply the instance matrix into the volume
                 //if (!m_is_bbl_3mf) {
@@ -5373,7 +5786,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                 if (triangle_mesh.volume() < 0)
                     triangle_mesh.flip_triangles();
 
-                volume = object.add_volume(std::move(triangle_mesh));
+                volume = add_3mf_volume(object, std::move(triangle_mesh), std::move(hull));
 
                 if (shared_mesh_id != -1)
                     //for some cases the shared mesh is in other plate and not loaded in cli slicing
@@ -5391,7 +5804,8 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             if (has_transform)
                 volume->source.transform = Slic3r::Geometry::Transformation(volume_matrix_to_object);
 
-            volume->calculate_convex_hull();
+            if (shared_volume && !volume->get_convex_hull_shared_ptr())
+                volume->calculate_convex_hull();
 
             //set transform from 3mf
             Slic3r::Geometry::Transformation comp_transformatino(sub_comp.transform);
@@ -5406,27 +5820,12 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
 
             // recreate custom supports, seam and mmu segmentation from previously loaded attribute
             {
-                volume->supported_facets.reserve(triangles_count);
-                volume->seam_facets.reserve(triangles_count);
-                volume->mmu_segmentation_facets.reserve(triangles_count);
-                volume->fuzzy_skin_facets.reserve(triangles_count);
-                volume->painted_modifier_facets.reserve(triangles_count);
-                for (size_t i=0; i<triangles_count; ++i) {
-                    assert(i < sub_object->geometry.custom_supports.size());
-                    assert(i < sub_object->geometry.custom_seam.size());
-                    assert(i < sub_object->geometry.mmu_segmentation.size());
-                    assert(i < sub_object->geometry.fuzzy_skin.size());
-                    if (! sub_object->geometry.custom_supports[i].empty())
-                        volume->supported_facets.set_triangle_from_string(i, sub_object->geometry.custom_supports[i]);
-                    if (! sub_object->geometry.custom_seam[i].empty())
-                        volume->seam_facets.set_triangle_from_string(i, sub_object->geometry.custom_seam[i]);
-                    if (! sub_object->geometry.mmu_segmentation[i].empty())
-                        volume->mmu_segmentation_facets.set_triangle_from_string(i, sub_object->geometry.mmu_segmentation[i]);
-                    if (!sub_object->geometry.fuzzy_skin[i].empty())
-                        volume->fuzzy_skin_facets.set_triangle_from_string(i, sub_object->geometry.fuzzy_skin[i]);
-                    if (!sub_object->geometry.painted_modifier[i].empty())
-                        volume->painted_modifier_facets.set_triangle_from_string(i, sub_object->geometry.painted_modifier[i]);
-                }
+                const auto &geo = sub_object->geometry;
+                Geometry::restore(geo.custom_supports, volume->supported_facets, 0, triangles_count);
+                Geometry::restore(geo.custom_seam, volume->seam_facets, 0, triangles_count);
+                Geometry::restore(geo.mmu_segmentation, volume->mmu_segmentation_facets, 0, triangles_count);
+                Geometry::restore(geo.fuzzy_skin, volume->fuzzy_skin_facets, 0, triangles_count);
+                Geometry::restore(geo.painted_modifier, volume->painted_modifier_facets, 0, triangles_count);
                 volume->supported_facets.shrink_to_fit();
                 volume->seam_facets.shrink_to_fit();
                 volume->mmu_segmentation_facets.shrink_to_fit();
@@ -5599,11 +5998,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                 its.vertices.assign(geometry.vertices.begin() + min_id, geometry.vertices.begin() + max_id + 1);
 
                 // BBS
-                for (const std::string prop_str : geometry.face_properties) {
-                    FaceProperty face_prop;
-                    face_prop.from_string(prop_str);
-                    its.properties.push_back(face_prop);
-                }
+                geometry.restore_properties(its);
 
                 // rebase indices to the current vertices list
                 for (Vec3i32& face : its.indices)
@@ -5626,28 +6021,15 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             if (triangle_mesh.volume() < 0)
                 triangle_mesh.flip_triangles();
 
-			ModelVolume* volume = object.add_volume(std::move(triangle_mesh));
+			ModelVolume* volume = add_3mf_volume(object, std::move(triangle_mesh));
             // stores the volume matrix taken from the metadata, if present
             if (has_transform)
                 volume->source.transform = Slic3r::Geometry::Transformation(volume_matrix_to_object);
-            volume->calculate_convex_hull();
 
             // recreate custom supports, seam and mmu segmentation from previously loaded attribute
-            volume->supported_facets.reserve(triangles_count);
-            volume->seam_facets.reserve(triangles_count);
-            volume->mmu_segmentation_facets.reserve(triangles_count);
-            for (size_t i=0; i<triangles_count; ++i) {
-                size_t index = volume_data.first_triangle_id + i;
-                assert(index < geometry.custom_supports.size());
-                assert(index < geometry.custom_seam.size());
-                assert(index < geometry.mmu_segmentation.size());
-                if (! geometry.custom_supports[index].empty())
-                    volume->supported_facets.set_triangle_from_string(i, geometry.custom_supports[index]);
-                if (! geometry.custom_seam[index].empty())
-                    volume->seam_facets.set_triangle_from_string(i, geometry.custom_seam[index]);
-                if (! geometry.mmu_segmentation[index].empty())
-                    volume->mmu_segmentation_facets.set_triangle_from_string(i, geometry.mmu_segmentation[index]);
-            }
+            Geometry::restore(geometry.custom_supports, volume->supported_facets, volume_data.first_triangle_id, triangles_count);
+            Geometry::restore(geometry.custom_seam, volume->seam_facets, volume_data.first_triangle_id, triangles_count);
+            Geometry::restore(geometry.mmu_segmentation, volume->mmu_segmentation_facets, volume_data.first_triangle_id, triangles_count);
             volume->supported_facets.shrink_to_fit();
             volume->seam_facets.shrink_to_fit();
             volume->mmu_segmentation_facets.shrink_to_fit();
@@ -5908,12 +6290,13 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         // reset current vertices
         if (current_object)
             current_object->geometry.vertices.clear();
+        mesh_section = { MeshSection::Kind::Vertices, XML_GetCurrentByteIndex(object_xml_parser), current_object ? &current_object->geometry : nullptr, object_unit_factor };
         return true;
     }
 
     bool _BBS_3MF_Importer::ObjectImporter::_handle_object_end_vertices()
     {
-        // do nothing
+        mesh_section.kind = MeshSection::Kind::None;
         return true;
     }
 
@@ -5947,46 +6330,20 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         // reset current triangles
         if (current_object)
             current_object->geometry.triangles.clear();
+        mesh_section = { MeshSection::Kind::Triangles, XML_GetCurrentByteIndex(object_xml_parser), current_object ? &current_object->geometry : nullptr, object_unit_factor };
         return true;
     }
 
     bool _BBS_3MF_Importer::ObjectImporter::_handle_object_end_triangles()
     {
-        // do nothing
+        mesh_section.kind = MeshSection::Kind::None;
         return true;
     }
 
     bool _BBS_3MF_Importer::ObjectImporter::_handle_object_start_triangle(const char** attributes, unsigned int num_attributes)
     {
-        // we are ignoring the following attributes:
-        // p1
-        // p2
-        // p3
-        // pid
-        // see specifications
-
-        // appends the triangle's vertices indices
-        // missing values are set equal to ZERO
-        if (current_object) {
-            current_object->geometry.triangles.emplace_back(
-                bbs_get_attribute_value_int(attributes, num_attributes, V1_ATTR),
-                bbs_get_attribute_value_int(attributes, num_attributes, V2_ATTR),
-                bbs_get_attribute_value_int(attributes, num_attributes, V3_ATTR));
-
-            current_object->geometry.custom_supports.push_back(bbs_get_attribute_value_string(attributes, num_attributes, CUSTOM_SUPPORTS_ATTR));
-            current_object->geometry.custom_seam.push_back(bbs_get_attribute_value_string(attributes, num_attributes, CUSTOM_SEAM_ATTR));
-            current_object->geometry.mmu_segmentation.push_back(bbs_get_attribute_value_string(attributes, num_attributes, MMU_SEGMENTATION_ATTR));
-            current_object->geometry.fuzzy_skin.push_back(bbs_get_attribute_value_string(attributes, num_attributes, CUSTOM_FUZZY_SKIN_ATTR));
-            for (int slot = 0; slot < int(TEXTURE_DISPLACEMENT_MAX_LAYERS); ++slot)
-                if (const char *paint = bbs_get_attribute_value_charptr(attributes, num_attributes, TEXTURE_DISPLACEMENT_ATTRS[slot])) {
-                    std::vector<std::string> &mask = current_object->geometry.texture_displacement[slot];
-                    mask.resize(current_object->geometry.triangles.size());
-                    mask.back() = paint;
-                }
-            current_object->geometry.painted_modifier.push_back(bbs_get_attribute_value_string(attributes, num_attributes, PAINTED_MODIFIER_ATTR));
-            // BBS
-            current_object->geometry.face_properties.push_back(bbs_get_attribute_value_string(attributes, num_attributes, FACE_PROPERTY_ATTR));
-        }
+        if (current_object)
+            current_object->geometry.append_triangle(attributes, num_attributes);
         return true;
     }
 
@@ -6066,7 +6423,11 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         bool res = true;
         unsigned int num_attributes = (unsigned int)XML_GetSpecifiedAttributeCount(object_xml_parser);
 
-        if (::strcmp(MODEL_TAG, name) == 0)
+        if (::strcmp(TRIANGLE_TAG, name) == 0)
+            res = _handle_object_start_triangle(attributes, num_attributes);
+        else if (::strcmp(VERTEX_TAG, name) == 0)
+            res = _handle_object_start_vertex(attributes, num_attributes);
+        else if (::strcmp(MODEL_TAG, name) == 0)
             res = _handle_object_start_model(attributes, num_attributes);
         else if (::strcmp(RESOURCES_TAG, name) == 0)
             res = _handle_object_start_resources(attributes, num_attributes);
@@ -6080,12 +6441,8 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             res = _handle_object_start_mesh(attributes, num_attributes);
         else if (::strcmp(VERTICES_TAG, name) == 0)
             res = _handle_object_start_vertices(attributes, num_attributes);
-        else if (::strcmp(VERTEX_TAG, name) == 0)
-            res = _handle_object_start_vertex(attributes, num_attributes);
         else if (::strcmp(TRIANGLES_TAG, name) == 0)
             res = _handle_object_start_triangles(attributes, num_attributes);
-        else if (::strcmp(TRIANGLE_TAG, name) == 0)
-            res = _handle_object_start_triangle(attributes, num_attributes);
         else if (::strcmp(COMPONENTS_TAG, name) == 0)
             res = _handle_object_start_components(attributes, num_attributes);
         else if (::strcmp(COMPONENT_TAG, name) == 0)
@@ -6104,7 +6461,11 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
 
         bool res = true;
 
-        if (::strcmp(MODEL_TAG, name) == 0)
+        if (::strcmp(TRIANGLE_TAG, name) == 0)
+            res = _handle_object_end_triangle();
+        else if (::strcmp(VERTEX_TAG, name) == 0)
+            res = _handle_object_end_vertex();
+        else if (::strcmp(MODEL_TAG, name) == 0)
             res = _handle_object_end_model();
         else if (::strcmp(RESOURCES_TAG, name) == 0)
             res = _handle_object_end_resources();
@@ -6118,12 +6479,8 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             res = _handle_object_end_mesh();
         else if (::strcmp(VERTICES_TAG, name) == 0)
             res = _handle_object_end_vertices();
-        else if (::strcmp(VERTEX_TAG, name) == 0)
-            res = _handle_object_end_vertex();
         else if (::strcmp(TRIANGLES_TAG, name) == 0)
             res = _handle_object_end_triangles();
-        else if (::strcmp(TRIANGLE_TAG, name) == 0)
-            res = _handle_object_end_triangle();
         else if (::strcmp(COMPONENTS_TAG, name) == 0)
             res = _handle_object_end_components();
         else if (::strcmp(COMPONENT_TAG, name) == 0)
@@ -6133,11 +6490,6 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
 
         if (!res)
             _stop_object_xml_parser();
-    }
-
-    void _BBS_3MF_Importer::ObjectImporter::_handle_object_xml_characters(const XML_Char* s, int len)
-    {
-        obj_curr_characters.append(s, len);
     }
 
     void XMLCALL _BBS_3MF_Importer::ObjectImporter::_handle_object_start_model_xml_element(void* userData, const char* name, const char** attributes)
@@ -6154,13 +6506,6 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             importer->_handle_object_end_model_xml_element(name);
     }
 
-    void XMLCALL _BBS_3MF_Importer::ObjectImporter::_handle_object_xml_characters(void* userData, const XML_Char* s, int len)
-    {
-        ObjectImporter* importer = (ObjectImporter*)userData;
-        if (importer != nullptr)
-            importer->_handle_object_xml_characters(s, len);
-    }
-
     bool _BBS_3MF_Importer::ObjectImporter::_extract_object_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat)
     {
         if (stat.m_uncomp_size == 0) {
@@ -6175,8 +6520,8 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         }
 
         XML_SetUserData(object_xml_parser, (void*)this);
+        // Object members use elements and attributes only. Leave character data (mostly mesh indentation) to Expat.
         XML_SetElementHandler(object_xml_parser, _BBS_3MF_Importer::ObjectImporter::_handle_object_start_model_xml_element, _BBS_3MF_Importer::ObjectImporter::_handle_object_end_model_xml_element);
-        XML_SetCharacterDataHandler(object_xml_parser, _BBS_3MF_Importer::ObjectImporter::_handle_object_xml_characters);
         XML_SetEntityDeclHandler(object_xml_parser, nullptr);
         XML_SetExternalEntityRefHandler(object_xml_parser, nullptr);
 
@@ -6185,8 +6530,9 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             XML_Parser& parser;
             _BBS_3MF_Importer::ObjectImporter& importer;
             const mz_zip_archive_file_stat& stat;
+            ModelXmlStream stream;
 
-            CallbackData(XML_Parser& parser, _BBS_3MF_Importer::ObjectImporter& importer, const mz_zip_archive_file_stat& stat) : parser(parser), importer(importer), stat(stat) {}
+            CallbackData(XML_Parser& parser, _BBS_3MF_Importer::ObjectImporter& importer, const mz_zip_archive_file_stat& stat) : parser(parser), importer(importer), stat(stat), stream(parser, importer.mesh_section) {}
         };
 
         CallbackData data(object_xml_parser, *this, stat);
@@ -6197,15 +6543,15 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         {
             mz_file_write_func callback = [](void* pOpaque, mz_uint64 file_ofs, const void* pBuf, size_t n)->size_t {
                 CallbackData* data = (CallbackData*)pOpaque;
-                if (!XML_Parse(data->parser, (const char*)pBuf, (int)n, (file_ofs + n == data->stat.m_uncomp_size) ? 1 : 0) || data->importer.object_parse_error()) {
+                if (!data->stream.parse((const char*)pBuf, n, file_ofs + n == data->stat.m_uncomp_size) || data->importer.object_parse_error()) {
                     char error_buf[1024];
-                    ::snprintf(error_buf, 1024, "Error (%s) while parsing '%s' at line %d", data->importer.object_parse_error_message(), data->stat.m_filename, (int)XML_GetCurrentLineNumber(data->parser));
+                    ::snprintf(error_buf, 1024, "Error (%s) while parsing '%s' at line %d", data->importer.object_parse_error_message(), data->stat.m_filename, (int)(XML_GetCurrentLineNumber(data->parser) + data->stream.skipped_lines()));
                     throw Slic3r::FileIOError(error_buf);
                 }
                 return n;
             };
             void* opaque = &data;
-            res = mz_zip_reader_extract_to_callback(&archive, stat.m_file_index, callback, opaque, 0);
+            res = extract_model_xml(archive, stat, callback, opaque);
         }
         catch (const version_error& e)
         {
@@ -6341,7 +6687,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         bool _add_object_to_model_stream(mz_zip_writer_staged_context &context, ObjectData const &object_data) const;
         void _add_object_components_to_stream(std::stringstream &stream, ObjectData const &object_data) const;
         //BBS: change volume to seperate objects
-        bool _add_mesh_to_object_stream(std::function<bool(std::string &, bool)> const &flush, ObjectData const &object_data) const;
+        bool _add_mesh_to_object_stream(std::function<bool(std::string &, bool)> const &flush, std::function<bool(const ZipBlock &)> const &append, ObjectData const &object_data) const;
         bool _add_build_to_model_stream(std::stringstream& stream, const BuildItemsList& build_items) const;
         bool _add_layer_height_profile_file_to_archive(mz_zip_archive& archive, Model& model);
         bool _add_cad_recipe_file_to_archive(mz_zip_archive& archive, Model& model);
@@ -7362,8 +7708,12 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             }
 
             // store metadata info
-            for (auto item : metadata_item_map) {
-                BOOST_LOG_TRIVIAL(info) << "bbs_3mf: save key= " << item.first << ", value = " << item.second;
+            for (const auto &item : metadata_item_map) {
+                if (item.first.rfind("OrcaRP:Draft", 0) == 0) {
+                    // Private diagnostic envelopes have no geometry or published preset semantics.
+                    if (m_minimal_published || metadata_item_map.count(ORCA_PUBLISHED_TAG)) continue;
+                } else
+                    BOOST_LOG_TRIVIAL(info) << "bbs_3mf: save key= " << item.first << ", value = " << item.second;
                 stream << " <" << METADATA_TAG << " name=\"" << item.first << "\">"
                        << xml_escape(item.second) << "</" << METADATA_TAG << ">\n";
                 if (item.first == BBL_APPLICATION_TAG && !m_minimal_published) {
@@ -7576,7 +7926,15 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             }
             return true;
         };
-        if (!_add_mesh_to_object_stream(flush, object_data)) {
+        auto append = [this, &context](const ZipBlock &block) {
+            if (!block.append_to(context)) {
+                add_error("Error during writing or compression");
+                BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ":" << __LINE__ << boost::format(", Error during writing or compression\n");
+                return false;
+            }
+            return true;
+        };
+        if (!_add_mesh_to_object_stream(flush, append, object_data)) {
             add_error("Unable to add mesh to archive");
             BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ":" << __LINE__ << boost::format(", Unable to add mesh to archive\n");
             return false;
@@ -7654,9 +8012,42 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
 #endif // EXPORT_3MF_USE_SPIRIT_KARMA_FP
 
     //BBS: change volume to seperate objects
-    bool _BBS_3MF_Exporter::_add_mesh_to_object_stream(std::function<bool(std::string &, bool)> const &flush, ObjectData const &object_data) const
+    bool _BBS_3MF_Exporter::_add_mesh_to_object_stream(std::function<bool(std::string &, bool)> const &flush, std::function<bool(const ZipBlock &)> const &append, ObjectData const &object_data) const
     {
         std::string output_buffer;
+
+        // Workers format and compress independent ranges in bounded batches. A single writer stores them in order.
+        auto write_ranges = [&](size_t count, const auto &format) {
+            constexpr size_t grain = 8192;
+            const size_t jobs  = (count + grain - 1) / grain;
+            const size_t slots = jobs < 2 ? 1 :
+                scratch_workers(tbb::this_task_arena::max_concurrency(), jobs, grain * 192 + ZipBlock::scratch_size, available_work_memory());
+            if (slots == 1) {
+                for (size_t begin = 0; begin < count; begin += grain) {
+                    format(begin, std::min(count, begin + grain), output_buffer);
+                    if (!flush(output_buffer, false)) return false;
+                }
+                return true;
+            }
+            if (!flush(output_buffer, true)) return false;
+            struct Page { std::string text; ZipBlock block; bool ok{ false }; };
+            std::vector<Page> pages(slots);
+            for (size_t first = 0; first < jobs; first += slots) {
+                const size_t batch = std::min(slots, jobs - first);
+                tbb::parallel_for(size_t(0), batch, [&](size_t i) {
+                    CNumericLocalesSetter locales_setter;
+                    Page        &page  = pages[i];
+                    const size_t begin = (first + i) * grain;
+                    page.text.clear();
+                    page.text.reserve(grain * 80);
+                    format(begin, std::min(count, begin + grain), page.text);
+                    page.ok = page.block.compress(page.text.data(), page.text.size());
+                });
+                for (size_t i = 0; i < batch; ++i)
+                    if (!pages[i].ok || !append(pages[i].block)) return false;
+            }
+            return true;
+        };
 
 #if 0
         auto flush = [this, &output_buffer, &context](bool force = false) {
@@ -7703,14 +8094,21 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             // Return pointer to the end.
             return ptr;
 #else
-            // Round-trippable float, shortest possible.
+#ifdef _WIN32
+            // These three fields share a 256-byte vertex buffer. Match "%.9g",
+            // including its exponent spelling and signed zero, without locale setup.
+            if (std::isfinite(f)) {
+                const auto out = std::to_chars(buf, buf + 32, double(f), std::chars_format::general, 9);
+                if (out.ec == std::errc{})
+                    return out.ptr;
+            }
+#endif
             return buf + sprintf(buf, "%.9g", f);
 #endif
         };
 
         auto const & object = *object_data.object;
 
-        char buf[256];
         unsigned int vertices_count = 0;
         //unsigned int triangles_count = 0;
         for (unsigned int index = 0; index < object.volumes.size(); index++) {
@@ -7765,24 +8163,25 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
 
             vertices_count += (int)its.vertices.size();
 
-            for (size_t i = 0; i < its.vertices.size(); ++i) {
-                //don't save the volume's matrix into vertex data
-                //add the shared mesh logic
-                //Vec3f v = (matrix * its.vertices[i].cast<double>()).cast<float>();
-                Vec3f v = its.vertices[i];
-                char* ptr = buf;
-                boost::spirit::karma::generate(ptr, boost::spirit::lit("     <") << VERTEX_TAG << " x=\"");
-                ptr = format_coordinate(v.x(), ptr);
-                boost::spirit::karma::generate(ptr, "\" y=\"");
-                ptr = format_coordinate(v.y(), ptr);
-                boost::spirit::karma::generate(ptr, "\" z=\"");
-                ptr = format_coordinate(v.z(), ptr);
-                boost::spirit::karma::generate(ptr, "\"/>\n");
-                *ptr = '\0';
-                output_buffer += buf;
-                if (!flush(output_buffer, false))
-                    return false;
-            }
+            if (!write_ranges(its.vertices.size(), [&](size_t begin, size_t end, std::string &page) {
+                char buf[256];
+                for (size_t i = begin; i < end; ++i) {
+                    //don't save the volume's matrix into vertex data
+                    //add the shared mesh logic
+                    //Vec3f v = (matrix * its.vertices[i].cast<double>()).cast<float>();
+                    Vec3f v = its.vertices[i];
+                    char* ptr = buf;
+                    boost::spirit::karma::generate(ptr, boost::spirit::lit("     <") << VERTEX_TAG << " x=\"");
+                    ptr = format_coordinate(v.x(), ptr);
+                    boost::spirit::karma::generate(ptr, "\" y=\"");
+                    ptr = format_coordinate(v.y(), ptr);
+                    boost::spirit::karma::generate(ptr, "\" z=\"");
+                    ptr = format_coordinate(v.z(), ptr);
+                    boost::spirit::karma::generate(ptr, "\"/>\n");
+                    page.append(buf, ptr);
+                }
+            }))
+                return false;
         //}
 
             output_buffer += "    </";
@@ -7809,97 +8208,97 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             //triangles_count += (int)its.indices.size();
             //unsigned int last_triangle_id = triangles_count - 1;
 
-            for (int i = 0; i < int(its.indices.size()); ++ i) {
-                {
-                    const Vec3i32 &idx = its.indices[i];
-                    char *ptr = buf;
-                    boost::spirit::karma::generate(ptr, boost::spirit::lit("     <") << TRIANGLE_TAG <<
-                        " v1=\"" << boost::spirit::int_ <<
-                        "\" v2=\"" << boost::spirit::int_ <<
-                        "\" v3=\"" << boost::spirit::int_ << "\"",
-                        idx[is_left_handed ? 2 : 0],
-                        idx[1],
-                        idx[is_left_handed ? 0 : 2]);
-                    *ptr = '\0';
-                    output_buffer += buf;
-                }
-
-                std::string custom_supports_data_string = volume->supported_facets.get_triangle_as_string(i);
-                if (! custom_supports_data_string.empty()) {
-                    output_buffer += " ";
-                    output_buffer += CUSTOM_SUPPORTS_ATTR;
-                    output_buffer += "=\"";
-                    output_buffer += custom_supports_data_string;
-                    output_buffer += "\"";
-                }
-
-                std::string custom_seam_data_string = volume->seam_facets.get_triangle_as_string(i);
-                if (! custom_seam_data_string.empty()) {
-                    output_buffer += " ";
-                    output_buffer += CUSTOM_SEAM_ATTR;
-                    output_buffer += "=\"";
-                    output_buffer += custom_seam_data_string;
-                    output_buffer += "\"";
-                }
-
-                std::string mmu_painting_data_string = volume->mmu_segmentation_facets.get_triangle_as_string(i);
-                if (! mmu_painting_data_string.empty()) {
-                    output_buffer += " ";
-                    output_buffer += MMU_SEGMENTATION_ATTR;
-                    output_buffer += "=\"";
-                    output_buffer += mmu_painting_data_string;
-                    output_buffer += "\"";
-                }
-
-                std::string fuzzy_skin_painting_data_string = volume->fuzzy_skin_facets.get_triangle_as_string(i);
-                if (!fuzzy_skin_painting_data_string.empty()) {
-                    output_buffer += " ";
-                    output_buffer += CUSTOM_FUZZY_SKIN_ATTR;
-                    output_buffer += "=\"";
-                    output_buffer += fuzzy_skin_painting_data_string;
-                    output_buffer += "\"";
-                }
-
-                // One attribute per texture displacement layer slot. Older readers ignore attributes they do
-                // not know, so a project written here still opens in a build without the feature - it just
-                // loses the paint, which is also all it could have done with it.
-                for (int slot = 0; slot < TEXTURE_DISPLACEMENT_MAX_LAYERS; ++slot) {
-                    const std::string texture_paint = volume->texture_displacement_facet(slot).get_triangle_as_string(i);
-                    if (texture_paint.empty())
-                        continue;
-                    output_buffer += " ";
-                    output_buffer += TEXTURE_DISPLACEMENT_ATTRS[slot];
-                    output_buffer += "=\"";
-                    output_buffer += texture_paint;
-                    output_buffer += "\"";
-                }
-
-                std::string painted_modifier_data_string = volume->painted_modifier_facets.get_triangle_as_string(i);
-                if (!painted_modifier_data_string.empty()) {
-                    output_buffer += " ";
-                    output_buffer += PAINTED_MODIFIER_ATTR;
-                    output_buffer += "=\"";
-                    output_buffer += painted_modifier_data_string;
-                    output_buffer += "\"";
-                }
-
-                // BBS
-                if (i < its.properties.size()) {
-                    std::string prop_str = its.properties[i].to_string();
-                    if (!prop_str.empty()) {
-                        output_buffer += " ";
-                        output_buffer += FACE_PROPERTY_ATTR;
-                        output_buffer += "=\"";
-                        output_buffer += prop_str;
-                        output_buffer += "\"";
+            if (!write_ranges(its.indices.size(), [&](size_t begin, size_t end, std::string &page) {
+                char buf[256];
+                for (size_t i = begin; i < end; ++i) {
+                    {
+                        const Vec3i32 &idx = its.indices[i];
+                        char *ptr = buf;
+                        boost::spirit::karma::generate(ptr, boost::spirit::lit("     <") << TRIANGLE_TAG <<
+                            " v1=\"" << boost::spirit::int_ <<
+                            "\" v2=\"" << boost::spirit::int_ <<
+                            "\" v3=\"" << boost::spirit::int_ << "\"",
+                            idx[is_left_handed ? 2 : 0],
+                            idx[1],
+                            idx[is_left_handed ? 0 : 2]);
+                        page.append(buf, ptr);
                     }
+
+                    std::string custom_supports_data_string = volume->supported_facets.get_triangle_as_string(i);
+                    if (! custom_supports_data_string.empty()) {
+                        page += " ";
+                        page += CUSTOM_SUPPORTS_ATTR;
+                        page += "=\"";
+                        page += custom_supports_data_string;
+                        page += "\"";
+                    }
+
+                    std::string custom_seam_data_string = volume->seam_facets.get_triangle_as_string(i);
+                    if (! custom_seam_data_string.empty()) {
+                        page += " ";
+                        page += CUSTOM_SEAM_ATTR;
+                        page += "=\"";
+                        page += custom_seam_data_string;
+                        page += "\"";
+                    }
+
+                    std::string mmu_painting_data_string = volume->mmu_segmentation_facets.get_triangle_as_string(i);
+                    if (! mmu_painting_data_string.empty()) {
+                        page += " ";
+                        page += MMU_SEGMENTATION_ATTR;
+                        page += "=\"";
+                        page += mmu_painting_data_string;
+                        page += "\"";
+                    }
+
+                    std::string fuzzy_skin_painting_data_string = volume->fuzzy_skin_facets.get_triangle_as_string(i);
+                    if (!fuzzy_skin_painting_data_string.empty()) {
+                        page += " ";
+                        page += CUSTOM_FUZZY_SKIN_ATTR;
+                        page += "=\"";
+                        page += fuzzy_skin_painting_data_string;
+                        page += "\"";
+                    }
+
+                    // One attribute per texture displacement layer slot. Older readers ignore attributes they do
+                    // not know, so a project written here still opens in a build without the feature - it just
+                    // loses the paint, which is also all it could have done with it.
+                    for (int slot = 0; slot < TEXTURE_DISPLACEMENT_MAX_LAYERS; ++slot) {
+                        const std::string texture_paint = volume->texture_displacement_facet(slot).get_triangle_as_string(i);
+                        if (texture_paint.empty())
+                            continue;
+                        page += " ";
+                        page += TEXTURE_DISPLACEMENT_ATTRS[slot];
+                        page += "=\"";
+                        page += texture_paint;
+                        page += "\"";
+                    }
+
+                    std::string painted_modifier_data_string = volume->painted_modifier_facets.get_triangle_as_string(i);
+                    if (!painted_modifier_data_string.empty()) {
+                        page += " ";
+                        page += PAINTED_MODIFIER_ATTR;
+                        page += "=\"";
+                        page += painted_modifier_data_string;
+                        page += "\"";
+                    }
+
+                    // BBS
+                    if (i < its.properties.size()) {
+                        std::string prop_str = its.properties[i].to_string();
+                        if (!prop_str.empty()) {
+                            page += " ";
+                            page += FACE_PROPERTY_ATTR;
+                            page += "=\"";
+                            page += prop_str;
+                            page += "\"";
+                        }
+                    }
+
+                    page += "/>\n";
                 }
-
-                output_buffer += "/>\n";
-
-                if (! flush(output_buffer, false))
-                    return false;
-            }
+            }))
+                return false;
             output_buffer += "    </";
             output_buffer += TRIANGLES_TAG;
             output_buffer += ">\n   </";
@@ -8376,7 +8775,12 @@ bool _BBS_3MF_Exporter::_add_model_config_file_to_archive(mz_zip_archive& archiv
         stream << "<" << CONFIG_TAG << ">\n";
 
         if (!m_skip_model)
-        for (const ObjectToObjectDataMap::value_type& obj_metadata : objects_data) {
+        // In the order of the model: the map is sorted by addresses, which differ from run to run.
+        for (const ModelObject *model_object : model.objects) {
+            const auto found = objects_data.find(model_object);
+            if (found == objects_data.end())
+                continue;
+            const ObjectToObjectDataMap::value_type &obj_metadata = *found;
             auto object_data = obj_metadata.second;
             const ModelObject *obj = object_data.object;
             if (obj != nullptr) {
@@ -8707,7 +9111,12 @@ bool _BBS_3MF_Exporter::_add_model_config_file_to_archive(mz_zip_archive& archiv
         if (!m_skip_model) {
         //BBS: store assemble related info
         stream << "  <" << ASSEMBLE_TAG << ">\n";
-        for (const ObjectToObjectDataMap::value_type& obj_metadata : objects_data) {
+        // In the order of the model: the map is sorted by addresses, which differ from run to run.
+        for (const ModelObject *model_object : model.objects) {
+            const auto found = objects_data.find(model_object);
+            if (found == objects_data.end())
+                continue;
+            const ObjectToObjectDataMap::value_type &obj_metadata = *found;
             auto object_data = obj_metadata.second;
             const ModelObject* obj = object_data.object;
             if (obj != nullptr) {
@@ -8861,20 +9270,19 @@ bool _BBS_3MF_Exporter::_add_model_config_file_to_archive(mz_zip_archive& archiv
                 // config value; the grouping result rounds it to the nearest of {0.2,0.4,0.6,0.8} for its
                 // internal matching key, so reading that back would rewrite a non-standard nozzle
                 // (e.g. 0.5 -> 0.4). Use this flag to keep the exact config value in that case.
-                auto* extruder_max_nozzle_count_option = dynamic_cast<const ConfigOptionInts*>(config.option("extruder_max_nozzle_count"));
-                const bool has_multi_nozzle_extruder = extruder_max_nozzle_count_option &&
-                    std::any_of(extruder_max_nozzle_count_option->values.begin(), extruder_max_nozzle_count_option->values.end(),
-                                [](int v) { return v > 1; });
+                const bool has_multi_nozzle_extruder = Slic3r::has_multi_nozzle_extruder(config);
 
                 stream << "    <" << METADATA_TAG << " " << KEY_ATTR << "=\"" << PRINTER_MODEL_ID_ATTR       << "\" " << VALUE_ATTR << "=\"" << plate_data->printer_model_id << "\"/>\n";
                 stream << "    <" << METADATA_TAG << " " << KEY_ATTR << "=\"" << NOZZLE_DIAMETERS_ATTR       << "\" " << VALUE_ATTR << "=\"" << nozzle_diameters_str << "\"/>\n";
                 stream << "    <" << METADATA_TAG << " " << KEY_ATTR << "=\"" << TIMELAPSE_TYPE_ATTR << "\" " << VALUE_ATTR << "=\"" << timelapse_type << "\"/>\n";
                 stream << "    <" << METADATA_TAG << " " << KEY_ATTR << "=\"" << SLICE_PREDICTION_ATTR << "\" " << VALUE_ATTR << "=\"" << plate_data->get_gcode_prediction_str() << "\"/>\n";
                 stream << "    <" << METADATA_TAG << " " << KEY_ATTR << "=\"" << SLICE_WEIGHT_ATTR      << "\" " << VALUE_ATTR << "=\"" <<  plate_data->get_gcode_weight_str() << "\"/>\n";
+                stream << "    <" << METADATA_TAG << " " << KEY_ATTR << "=\"" << PAUSE_COUNT_ATTR << "\" " << VALUE_ATTR << "=\"" << plate_data->pause_count << "\"/>\n";
                 stream << "    <" << METADATA_TAG << " " << KEY_ATTR << "=\"" << FIRST_LAYER_TIME_ATTR      << "\" " << VALUE_ATTR << "=\"" <<  plate_data->first_layer_time << "\"/>\n";
                 stream << "    <" << METADATA_TAG << " " << KEY_ATTR << "=\"" << OUTSIDE_ATTR      << "\" " << VALUE_ATTR << "=\"" << std::boolalpha<< plate_data->toolpath_outside << "\"/>\n";
                 stream << "    <" << METADATA_TAG << " " << KEY_ATTR << "=\"" << SUPPORT_USED_ATTR << "\" " << VALUE_ATTR << "=\"" << std::boolalpha<< plate_data->is_support_used << "\"/>\n";
                 stream << "    <" << METADATA_TAG << " " << KEY_ATTR << "=\"" << LABEL_OBJECT_ENABLED_ATTR << "\" " << VALUE_ATTR << "=\"" << std::boolalpha<< plate_data->is_label_object_enabled << "\"/>\n";
+                stream << "    <" << METADATA_TAG << " " << KEY_ATTR << "=\"" << SUPPORT_MATERIAL_ON_WIPE_TOWER_ATTR << "\" " << VALUE_ATTR << "=\"" << std::boolalpha << false << "\"/>\n";
                 // Report the plate's dynamic-map state from the grouping result. The result is present
                 // for the whole fleet (a static single-nozzle result too), so this if-branch is normally
                 // taken; is_support_dynamic_nozzle_map() is false for any non-dynamic (static /
@@ -8888,6 +9296,8 @@ bool _BBS_3MF_Exporter::_add_model_config_file_to_archive(mz_zip_archive& archiv
                     bool has_filament_switcher = config.has("has_filament_switcher") ? config.opt_bool("has_filament_switcher") : false;
                     stream << "    <" << METADATA_TAG << " " << KEY_ATTR << "=\"" << HAS_FILAMENT_SWITCHER_ATTR << "\" " << VALUE_ATTR << "=\"" << std::boolalpha << has_filament_switcher << "\"/>\n";
                 }
+                stream << "    <" << METADATA_TAG << " " << KEY_ATTR << "=\"" << MULTI_NOZZLE_DIAMETER_MODE_ATTR << "\" " << VALUE_ATTR << "=\""
+                       << (multi_nozzle_diameter_mode_enabled(config) ? "1" : "0") << "\"/>\n";
 
                 std::vector<int> filament_maps = plate_data->filament_maps;
                 if (filament_maps.empty())
@@ -9014,7 +9424,10 @@ bool _BBS_3MF_Exporter::_add_model_config_file_to_archive(mz_zip_archive& archiv
                            << FILAMENT_NOZZLE_DIAMETER_TAG << "=\"" << filament_nozzle_diameter << "\" "
                            << FILAMENT_NOZZLE_VOLUME_TYPE_TAG << "=\"" << filament_nozzle_volume_type << "\" "
                            << FILAMENT_USED_FOR_OBJECT << "=\"" << std::boolalpha << it->used_for_object << "\" "
-                           << FILAMENT_USED_FOR_SUPPORT << "=\"" << std::boolalpha << it->used_for_support << "\"/>\n";
+                           << FILAMENT_USED_FOR_SUPPORT << "=\"" << std::boolalpha << it->used_for_support << "\" "
+                           << FILAMENT_DIRECTLY_USED_ATTR << "=\"" << std::boolalpha << it->directly_used << "\" "
+                           << FILAMENT_TOTAL_LOAD_TIME_TAG << "=\"" << it->total_load_time << "\" "
+                           << FILAMENT_TOTAL_UNLOAD_TIME_TAG << "=\"" << it->total_unload_time << "\"/>\n";
                 }
 
                 // Mixed (virtual) filaments used by this plate. These are resolved to physical
@@ -9133,10 +9546,25 @@ bool _BBS_3MF_Exporter::_add_gcode_file_to_archive(mz_zip_archive& archive, cons
                     result = false;
                 }
                 boost::filesystem::ifstream ifs(src_gcode_file, std::ios::binary);
-                std::string buf(64 * 1024, 0);
-                while (ifs) {
-                    ifs.read(buf.data(), buf.size());
-                    mz_zip_writer_add_staged_data(&context, buf.data(), ifs.gcount());
+                // The file is read in order, its parts are compressed by all cores and stored in order.
+                constexpr size_t part_size = 1024 * 1024;
+                struct Part { std::string text; size_t size{ 0 }; ZipBlock block; bool ok{ false }; };
+                std::vector<Part> parts(scratch_workers(tbb::this_task_arena::max_concurrency(), size_t(-1), 2 * part_size + ZipBlock::scratch_size, available_work_memory()));
+                bool stored = true;
+                while (ifs && stored) {
+                    size_t count = 0;
+                    for (; count < parts.size() && ifs; ++ count) {
+                        parts[count].text.resize(part_size);
+                        ifs.read(parts[count].text.data(), part_size);
+                        parts[count].size = size_t(ifs.gcount());
+                    }
+                    tbb::parallel_for(size_t(0), count, [&parts](size_t i) { parts[i].ok = parts[i].block.compress(parts[i].text.data(), parts[i].size); });
+                    for (size_t i = 0; i < count && stored; ++ i)
+                        stored = parts[i].ok && parts[i].block.append_to(context);
+                }
+                if (!stored) {
+                    BOOST_LOG_TRIVIAL(error) << "Unable to compress the G-code, filename = " << src_gcode_file;
+                    result = false;
                 }
                 mz_zip_writer_add_staged_finish(&context);
             }
@@ -9479,11 +9907,10 @@ private:
 
     ~_BBS_Backup_Manager() {
 #ifdef _WIN32
-        // Runs at DLL unload, after ExitProcess killed the worker, which may have died holding m_mutex.
-        if (!m_mutex.try_lock()) {
-            m_thread.detach();
-            return;
-        }
+        // In a DLL this runs after ExitProcess has killed the worker, possibly while it held m_mutex.
+        while (!m_mutex.try_lock())
+            if (m_thread.timed_join(boost::posix_time::milliseconds(1)))
+                return;
         m_mutex.unlock();
 #endif
         push_task({Exit});

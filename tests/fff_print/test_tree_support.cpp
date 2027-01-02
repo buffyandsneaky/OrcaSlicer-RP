@@ -1,6 +1,7 @@
 #include <catch2/catch_all.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <initializer_list>
 #include <utility>
 #include <vector>
@@ -19,6 +20,7 @@
 #include <catch2/matchers/catch_matchers.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <tbb/task_arena.h>
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/TriangleMesh.hpp"
 
@@ -27,6 +29,7 @@
 #include "libslic3r/ExtrusionEntityCollection.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Print.hpp"
+#include "libslic3r/Support/TreeSupport.hpp"
 
 using namespace Slic3r::Test;
 using namespace Slic3r;
@@ -65,6 +68,45 @@ TriangleMesh slab_with_two_wings_mesh()
     mesh.merge(slab);
     mesh.merge(front);
     mesh.merge(back);
+    return mesh;
+}
+
+// A slab on a pillar with a wavy underside. Some of its layers have more than 100 separate overhangs, where the
+// overhang detection gives up its search for sharp tails.
+TriangleMesh slab_with_wavy_underside_mesh()
+{
+    const int    cells = 40;
+    const double size  = 40.;
+    indexed_triangle_set its;
+    for (int side : { 0, 1 })
+        for (int y = 0; y <= cells; ++y)
+            for (int x = 0; x <= cells; ++x) {
+                const double px = size * x / cells, py = size * y / cells;
+                its.vertices.emplace_back(float(px), float(py),
+                                          side ? 20.f : float(14. + 1.5 * std::sin(px * 0.6) * std::cos(py * 0.5) + 0.02 * px));
+            }
+    const int  row = cells + 1, top = row * row;
+    const auto quad = [&its](int a, int b, int c, int d) {
+        its.indices.emplace_back(a, b, c);
+        its.indices.emplace_back(a, c, d);
+    };
+    for (int y = 0; y < cells; ++y)
+        for (int x = 0; x < cells; ++x) {
+            const int a = y * row + x;
+            quad(a, a + row, a + row + 1, a + 1);
+            quad(top + a, top + a + 1, top + a + row + 1, top + a + row);
+        }
+    for (int i = 0; i < cells; ++i) {
+        quad(i, i + 1, top + i + 1, top + i);
+        const int back = cells * row + i, left = i * row, right = i * row + cells;
+        quad(back + 1, back, top + back, top + back + 1);
+        quad(left + row, left, top + left, top + left + row);
+        quad(right, right + row, top + right + row, top + right);
+    }
+    TriangleMesh mesh(its);
+    TriangleMesh pillar = make_cube(8., 8., 18.);
+    pillar.translate(16.f, 16.f, 0.f);
+    mesh.merge(pillar);
     return mesh;
 }
 
@@ -309,6 +351,35 @@ TEST_CASE("Tree support toolpaths do not depend on thread scheduling", "[TreeSup
     SECTION("hybrid on the model")  { sliced_twice_matches(two_tier_mesh(), 0, "tree_hybrid"); }
 }
 
+// A crowded layer ends the search for sharp tails above it. The layers are searched in parallel, so which ones were still
+// searched depended on when a thread reached the crowded one.
+TEST_CASE("Tree support finds the same sharp tails on any number of threads above a layer crowded with overhangs", "[TreeSupport][Regression]")
+{
+    const TriangleMesh mesh = slab_with_wavy_underside_mesh();
+    const auto         tails_and_points = [&mesh](int threads) {
+        std::pair<std::vector<size_t>, Points> result;
+        tbb::task_arena(threads).execute([&] {
+            Slic3r::Print print;
+            slice_with_tree_support(mesh, print, "tree_slim");
+            for (const Layer *layer : print.objects().front()->layers())
+                result.first.push_back(layer->sharp_tails.size());
+            result.second = support_points(print);
+        });
+        return result;
+    };
+    const auto [tails, points] = tails_and_points(1);
+    REQUIRE(points.size() > 1000);
+    // Without sharp tails below the crowded layer nothing would be left to lose.
+    REQUIRE(std::any_of(tails.begin(), tails.end(), [](size_t count) { return count > 0; }));
+    for (int threads : { 2, 4, 5, 16, 16 }) {
+        CAPTURE(threads);
+        const auto [other_tails, other_points] = tails_and_points(threads);
+        CHECK(other_tails == tails);
+        CHECK(other_points.size() == points.size());
+        CHECK(first_difference(points, other_points) == points.size());
+    }
+}
+
 // Prim breaks equal-distance ties by heap address. A 1 mm branch diameter puts neighbours close
 // enough to tie, and an explicit line width pins max_move_dist, so the moved tie winner reaches
 // the support toolpaths.
@@ -498,4 +569,33 @@ TEST_CASE("Hybrid tree support first layer expansion stays on the bed", "[TreeSu
     // Without the expansion the support stops near the ledge's edge at 54 mm, so this shows the expansion ran.
     REQUIRE(max_x > 55.);
     CHECK(max_x <= bed_max_x);
+}
+
+TEST_CASE("The support of a large flat overhang counts once", "[TreeSupport]")
+{
+    // A slab on a pillar. Nothing but the bed is below the free part of the slab, so a hybrid support begins with a single
+    // area. The number of places per layer decides if branches are round or square.
+    TriangleMesh mesh = make_cube(10., 30., 11.), slab = make_cube(50., 30., 2.);
+    slab.translate(0.f, 0.f, 10.f);
+    mesh.merge(slab);
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({ { "enable_support", "1" }, { "support_type", "tree(auto)" }, { "support_style", "tree_hybrid" } });
+    Model        model;
+    ModelObject *object = model.add_object();
+    object->name        = "slab";
+    object->add_volume(mesh);
+    object->add_instance()->set_offset(Vec3d(100., 100., 0.));
+    object->ensure_on_bed();
+    Print print;
+    print.set_status_silent();
+    print.auto_assign_extruders(object);
+    print.apply(model, config);
+    print.process();
+    PrintObject &print_object = *print.get_object(0);
+    REQUIRE(! print_object.support_layers().empty());
+    print_object.clear_support_layers();
+    TreeSupport support(print_object, print_object.slicing_parameters());
+    support.throw_on_cancel = [] {};
+    support.generate();
+    CHECK(support.avg_node_per_layer == 1);
 }

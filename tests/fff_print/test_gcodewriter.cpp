@@ -1285,14 +1285,14 @@ SCENARIO("set_pressure_advance emits Klipper form with optional EXTRUDER=extrude
             std::string out = writer.set_pressure_advance(0.05);
             THEN("Output contains SET_PRESSURE_ADVANCE ADVANCE=0.05 with no EXTRUDER qualifier") {
                 REQUIRE_THAT(out, Catch::Matchers::ContainsSubstring("SET_PRESSURE_ADVANCE"));
-                REQUIRE_THAT(out, Catch::Matchers::ContainsSubstring("ADVANCE=0.05; Override"));
+                REQUIRE_THAT(out, Catch::Matchers::ContainsSubstring("ADVANCE=0.05 ; Override"));
                 REQUIRE_THAT(out, !Catch::Matchers::ContainsSubstring("EXTRUDER="));
             }
         }
         WHEN("set_pressure_advance is called with tool=0") {
             std::string out = writer.set_pressure_advance(0.04, 0);
             THEN("Output targets EXTRUDER=extruder (no trailing index)") {
-                REQUIRE_THAT(out, Catch::Matchers::ContainsSubstring("EXTRUDER=extruder;"));
+                REQUIRE_THAT(out, Catch::Matchers::ContainsSubstring("EXTRUDER=extruder ;"));
                 REQUIRE_THAT(out, !Catch::Matchers::ContainsSubstring("EXTRUDER=extruder0"));
             }
         }
@@ -1761,6 +1761,24 @@ static size_t count_g1(const std::string &gcode)
         if (line.cmd_is("G1")) ++n;
     });
     return n;
+}
+
+TEST_CASE("A sequential pickup already above the object does not stack a second hop", "[GCodeWriter][Regression]")
+{
+    GCodeWriter writer;
+    configure_lift_writer(writer);
+    writer.set_position(Vec3d(12., 12., 10.));
+    writer.set_current_position_clear(true);
+    writer.lazy_lift(LiftType::NormalLift);
+    writer.travel_to_z(12., "", true);
+    writer.adopt_travel_lift(10.);
+    writer.lazy_lift(LiftType::NormalLift);
+    const auto travel = writer.travel_to_xyz(Vec3d(80., 82., 10.));
+    CHECK(travel.find(" Z") == std::string::npos);
+    CHECK(writer.get_position().z() == 12.);
+    CHECK(writer.get_zhop() == 2.);
+    writer.unlift();
+    CHECK(writer.get_position().z() == 10.);
 }
 
 SCENARIO("Axis remap: no lift is commanded through the uninitialised origin", "[GCodeWriter][remap]")

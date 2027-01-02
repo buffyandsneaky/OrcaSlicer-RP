@@ -1,90 +1,6 @@
-# OrcaSlicer RP · Regional Painting and Support Engineering
+# OrcaSlicer-RP desktop build
 
-**Paint fine details on dense models. Plan how you’ll get the supports out before you print.**
-
-I’m developing two related tools in this independent [OrcaSlicer](https://github.com/OrcaSlicer/OrcaSlicer) fork. A tiny brush stroke can leave you waiting for the slicer to catch up. And a support that looks fine on screen can be nearly impossible to remove without damaging the print.
-
-| What you want to do | Where to start |
-| --- | --- |
-| Paint a close-up or protect a finished area while you work | **Prepare → Color Painting → Regional painting** |
-| Inspect supports, flag difficult contacts or add a local soluble fill | **Slice plate → Preview → Support Engineering** |
-
-**[Download RP v0.8.0-rc.3 for Windows x64](https://github.com/buffyandsneaky/OrcaSlicer-RP/releases/download/rp-v0.8.0-rc.3/OrcaSlicer-RP-v0.8.0-rc.3-Win64.zip)** · [Release notes and checksum](https://github.com/buffyandsneaky/OrcaSlicer-RP/releases/tag/rp-v0.8.0-rc.3) · [Matching source](https://github.com/buffyandsneaky/OrcaSlicer-RP/tree/preview/unified-rp-0.8.0-rc.3)
-
-RP v0.8.0-rc.3 includes both tools and uses standard OrcaSlicer printer connections by default. The [earlier v0.7.5 preview](https://github.com/buffyandsneaky/OrcaSlicer-RP/releases/tag/rp-v0.7.5-preview) includes Regional Painting only.
-
-## Regional Painting
-
-### Why I started this project
-
-I was painting a bust with **3,214,162 triangles and 16 filaments**. I’d zoom in, paint a tiny spot, release the mouse, then move to the next spot. Sometimes OrcaSlicer appeared to freeze. Even undoing a single mark could leave me waiting.
-
-In one close-up, just **57,570 faces** were visible. That’s **1.79% of the model**.
-
-> If I’m painting only what I can see, why should a tiny brush stroke have to wait for work on the entire model? And where the work is independent, why can’t several CPU cores share it?
-
-I wanted to keep every triangle. Simplifying the mesh would mean losing the very detail I was trying to paint.
-
-### How it works
-
-- **Automatic** follows the visible surfaces in the 3D viewport. Zoom, pan, rotate or resize the window and the editable area follows. It stays steady during each stroke. You can start painting without drawing a rectangle.
-- **Manual** keeps your chosen faces selected as you turn the model. Lock, dim or hide the rest to protect nearby details. For example, select a strand of hair once and paint it from several angles.
-
-Your brush determines the shape of the mark. The region determines where the brush can make changes. The full model still goes to the slicer.
-
-OrcaSlicer already used multiple CPU cores for some operations. The delays I investigated could happen after the brush found its target, while saving paint data, updating the display or recording undo history. RP reuses unchanged data, updates affected geometry and shares independent visibility checks across CPU cores. Strokes commit in order, each with its own undo step.
-
-## Support Engineering
-
-### Why I wanted to build it
-
-A model can print perfectly and still leave you with a problem. **How do you get the supports out without breaking the part you just printed?**
-
-On detailed, organic models, a PLA support can grow into a deep recess, branch out behind a narrow opening or wrap around a delicate feature. A PETG interface can help the support separate from the model. But even if that contact releases cleanly, the support itself may still be trapped inside. There may be no room to get a tool in, break the branches apart or pull them back through the opening.
-
-I wanted to see those trouble spots **before I committed to the print**. I also wanted to keep using conventional supports wherever they work well and have another option for the few places where they don’t.
-
-That’s why I added local soluble fills. If the whole support would be trapped, making just the contact layer soluble can still leave a piece of PLA stuck inside. I wanted to be able to fill that difficult space with a soluble material such as PVA, while leaving the surrounding model, color painting and support settings intact.
-
-That raises one more question. **If I can’t get a tool in there, can water get in and the dissolved material get back out?** That’s why checking access to the cavity is part of the design.
-
-### Inspect the supports
-
-Open **Support Engineering** after slicing. The workspace examines the generated support paths and flags thin contacts, tight clearances and groups with no obvious straight path out. You can focus on a suggestion, step through layers or cut a temporary section through the model to see inside.
-
-Hide conventional and soluble supports independently, or isolate the main structure, connecting layers and contact interface. These visibility controls leave the print unchanged.
-
-### Choose a local correction
-
-- **Change where supports grow.** Paint an enforcer or blocker on the model, then reslice to see how the slicer routes the supports.
-- **Use soluble material in a difficult gap.** Keep conventional supports elsewhere. Choose **Add PVA / Soluble Fill**, select a compatible filament and click inside the opening. Extend the fill with more clicks or hold **Shift** and drag to trim it.
-- **Check the result.** Choose **Keep fill**, then **Build fills and reslice**. In **Preview → Filament**, inspect the actual paths layer by layer. The removable fill has its own walls and infill. Your support body and interface settings stay in place.
-
-In one Windows test, the exported G-code contained soluble fill on **63 layers** using filament 5, while the support interface stayed on filament 4. That’s the practical benefit of local control. You can change what goes into one cavity without changing every support contact on the plate.
-
-### What still needs your judgment
-
-The removal check tests six straight directions. A support might come out with a twist, and a clear path might still be too narrow for your tools. The water-access check looks for a straight route to the outside. It can miss curved passages and cannot confirm that a cavity will drain completely. Inspect material compatibility, nozzle assignments, clearance and drainage before printing. Physical removal and dissolution remain unverified.
-
-## Getting started with RP v0.8.0-rc.3
-
-Extract the whole ZIP into a **new writable folder** and run **Start Regional Painting.cmd**. The same application includes Support Engineering. The portable profile lives in the adjacent `data_dir` folder. Try a copy of your project first.
-
-Select your printer and configure its supported host in the portable profile. Test the connection before sending a job. You can also export G-code locally. Vendor account and firmware requirements still apply.
-
-The Windows x64 build passed **253 native tests**. Automated desktop tests verified OctoPrint uploads and error handling with a simulator, plus connection checks with simulated Moonraker and PrusaLink hosts. Physical printers and vendor cloud accounts remain untested.
-
-The Windows title bar identifies **RP v0.8.0-rc.3** and build `492e8851`. The [public source](https://github.com/buffyandsneaky/OrcaSlicer-RP/tree/preview/unified-rp-0.8.0-rc.3) contains the same application code, resources and tests. Its Git identifier differs because the fork maintains its own documentation and workflows. [Build instructions](https://www.orcaslicer.com/wiki/how_to_build)
-
-The first stroke after a camera change can still take longer while visibility updates. Linux and macOS verification of the combined build remains open.
-
-The links and downloads under **Original OrcaSlicer project** belong to upstream OrcaSlicer.
-
-Development, testing and documentation were AI-assisted. OrcaSlicer’s AGPL-3.0 license, copyright notices and third-party acknowledgments are preserved.
-
----
-
-## Original OrcaSlicer project
+Experimental source snapshot for b6b31a52. This branch builds Linux and macOS packages for review. See the [project home](https://github.com/buffyandsneaky/OrcaSlicer-RP) for published releases.
 
 <div align="center">
 
@@ -291,6 +207,39 @@ If you're running Klipper, it's recommended to add the following configuration t
 [gcode_arcs]
 resolution: 0.1
 ```
+
+# Supports
+
+**OrcaSlicer** is an open-source project, and we're deeply grateful to all our sponsors and backers.  
+Their generous support helps fund filaments and other essential 3D printing materials for the project.  
+Thank you! :)
+
+## Sponsors
+
+<table>
+<tr>
+<td>
+<a href="https://qidi3d.com/" style="display:inline-block; border-radius:8px; background:#fff;">
+  <img src="SoftFever_doc\sponsor_logos\QIDI.png" alt="QIDI" width="100" height="100">
+</a>
+</td>
+<td>
+<a href="https://bigtree-tech.com/" style="display:inline-block; border-radius:8px; background:#222;">
+    <img src="SoftFever_doc\sponsor_logos\BigTreeTech.png" alt="BIGTREE TECH" width="100" height="100">
+</a>
+</td>
+</tr>
+</table>
+
+## Backers:
+
+**Ko-fi supporters** ☕: [Backers list](https://github.com/user-attachments/files/16147016/Supporters_638561417699952499.csv)
+
+## Support the project
+
+<a href="https://github.com/sponsors/SoftFever"><img src="https://img.shields.io/badge/GitHub%20Sponsors-30363D?style=flat&logo=GitHub-Sponsors&logoColor=EA4AAA" height="50"></a>  
+<a href="https://ko-fi.com/G2G5IP3CP"><img src="https://img.shields.io/badge/Support_me_on_Ko--fi-FF5E5B?style=flat&logo=ko-fi&logoColor=white" height="50"></a>  
+<a href="https://paypal.me/softfever3d"><img src="https://img.shields.io/badge/PayPal-003087?style=flat&logo=paypal&logoColor=fff" height="50"></a>
 
 ## Some Background
 

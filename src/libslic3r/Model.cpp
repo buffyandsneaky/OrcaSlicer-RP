@@ -1,4 +1,7 @@
 #include "Model.hpp"
+#include "PaintedSurface.hpp"
+#include <unordered_map>
+#include <tbb/parallel_for.h>
 #include "FilamentMixer.hpp"
 #include "calib.hpp"
 #include "Format/STEP.hpp"
@@ -1535,6 +1538,16 @@ ModelVolume *ModelObject::add_volume(TriangleMesh &&mesh, ModelVolumeType type /
     return v;
 }
 
+ModelVolume* ModelObject::add_volume(TriangleMesh &&mesh, TriangleMesh &&convex_hull)
+{
+    imported_parts_hidden = false;
+    ModelVolume* v = new ModelVolume(this, std::move(mesh), std::move(convex_hull));
+    this->volumes.push_back(v);
+    // BBS: backup
+    Slic3r::save_object_mesh(*this);
+    return v;
+}
+
 ModelVolume* ModelObject::add_volume(const ModelVolume &other, ModelVolumeType type /*= ModelVolumeType::INVALID*/)
 {
     imported_parts_hidden = false;
@@ -1583,10 +1596,13 @@ ModelVolume* ModelObject::add_volume_with_shared_mesh(const ModelVolume &other, 
     ModelVolume* v = new ModelVolume(this, other.m_mesh);
     if (type != ModelVolumeType::INVALID && v->type() != type)
         v->set_type(type);
+    // The 3MF importer creates additional model parts from the same
+    // centered mesh. A hull is in mesh coordinates, before the instance
+    // transform. Keep separate storage because volume edits can mutate it.
+    // Painted modifiers have their own ownership rule in add_painted_modifier.
+    if (type == ModelVolumeType::MODEL_PART && other.m_convex_hull)
+        v->m_convex_hull = std::make_shared<TriangleMesh>(*other.m_convex_hull);
     this->volumes.push_back(v);
-	// The volume should already be centered at this point of time when copying shared pointers of the triangle mesh and convex hull.
-//	v->center_geometry_after_creation();
-//    this->invalidate_bounding_box();
     // BBS: backup
     Slic3r::save_object_mesh(*this);
     return v;
@@ -3015,27 +3031,37 @@ std::vector<int> ModelVolume::get_extruders() const
         || this->is_precise_seam()) // Precise Seam is non-printing helper geometry
         return std::vector<int>();
 
-    if (mmu_segmentation_facets.timestamp() != mmuseg_ts) {
-        std::vector<indexed_triangle_set> its_per_type;
-        mmuseg_extruders.clear();
-        mmuseg_ts = mmu_segmentation_facets.timestamp();
-        mmu_segmentation_facets.get_facets(*this, its_per_type);
-        for (int idx = 1; idx < its_per_type.size(); idx++) {
-            indexed_triangle_set& its = its_per_type[idx];
-            if (its.indices.empty())
-                continue;
-
-            mmuseg_extruders.push_back(idx);
+    // Both 3MF import and selector serialization record the leaf states.
+    // Do not build adjacency and a separate mesh per filament just to list
+    // IDs for a plate or tower. Never flatten a published paint revision.
+    const auto &paint = mmu_segmentation_facets;
+    const auto &states = paint.used_states();
+    const auto can_use_states = [&]() {
+        if (paint.paint_revision() || paint.empty())
+            return true;
+        // Legacy data may lack a state summary. A stale face reference
+        // stops the native decoder early, so retain its behavior there.
+        const auto &roots = paint.get_data().triangles_to_split;
+        return roots.front().triangle_idx >= 0 && size_t(roots.back().triangle_idx) < mesh().facets_count() &&
+               std::find(states.begin(), states.end(), true) != states.end();
+    };
+    std::vector<int> extruders;
+    if (can_use_states()) {
+        if (!paint.empty()) {
+            for (size_t state = 1; state < states.size(); ++state)
+                if (states[state])
+                    extruders.push_back(int(state));
         }
+    } else {
+        std::vector<indexed_triangle_set> meshes;
+        paint.get_facets(*this, meshes);
+        for (size_t state = 1; state < meshes.size(); ++state)
+            if (!meshes[state].indices.empty())
+                extruders.push_back(int(state));
     }
-
-    std::vector<int> volume_extruders = mmuseg_extruders;
-
-    int volume_extruder_id = this->extruder_id();
-    if (volume_extruder_id > 0)
-        volume_extruders.push_back(volume_extruder_id);
-
-    return volume_extruders;
+    if (const int id = extruder_id(); id > 0)
+        extruders.push_back(id);
+    return extruders;
 }
 
 void ModelVolume::update_extruder_count(size_t extruder_count)
@@ -3466,10 +3492,9 @@ void ModelVolume::convert_from_meters()
 
 bool ModelVolume::is_mm_painted_everywhere() const
 {
-    const TriangleSelector::TriangleSplittingData &data = this->mmu_segmentation_facets.get_data();
     // Unpainted facets are not stored, and the unpainted parts of a split facet are stored as NONE.
-    return data.triangles_to_split.size() == this->mesh().its.indices.size() &&
-           !data.used_states[static_cast<size_t>(EnforcerBlockerType::NONE)];
+    return mmu_segmentation_facets.painted_roots() == mesh().its.indices.size() &&
+           !mmu_segmentation_facets.used_states()[static_cast<size_t>(EnforcerBlockerType::NONE)];
 }
 
 // Orca: Implement prusa's filament shrink compensation approach
@@ -3478,11 +3503,11 @@ std::vector<size_t> ModelVolume::get_extruders_from_multi_material_painting() co
      if (!this->is_mm_painted())
          return {};
 
-     const TriangleSelector::TriangleSplittingData &data = this->mmu_segmentation_facets.get_data();
+     const auto &states = mmu_segmentation_facets.used_states();
 
      std::vector<size_t> extruders;
-     for (size_t state_idx = static_cast<size_t>(EnforcerBlockerType::Extruder1); state_idx < data.used_states.size(); ++state_idx) {
-         if (data.used_states[state_idx])
+     for (size_t state_idx = static_cast<size_t>(EnforcerBlockerType::Extruder1); state_idx < states.size(); ++state_idx) {
+         if (states[state_idx])
              extruders.emplace_back(state_idx - 1);
      }
 
@@ -3792,11 +3817,16 @@ double Model::findMaxSpeed(const ModelObject* object) {
             supportSpeedObj = object->config.get().opt_float_nullable(objectKey, 0);
         if (objectKey == "outer_wall_speed")
             externalPerimeterSpeedObj = object->config.get().opt_float_nullable(objectKey, 0);
-        if (objectKey == "small_perimeter_speed")
-            smallPerimeterSpeedObj = object->config.get().opt_float_or_percent_nullable(objectKey, 0).get_abs_value(externalPerimeterSpeedObj);
-        if (objectKey == "small_support_perimeter_speed")
-            smallSupportPerimeterSpeedObj = object->config.get().opt_float_or_percent_nullable(objectKey, 0).get_abs_value(supportSpeedObj);
     }
+    // A percentage is taken of the object's own base speed, so it is resolved after the loop has read that speed:
+    // the keys come sorted, and small_support_perimeter_speed sorts before support_speed.
+    const auto small_speed = [object](const char *key, double base_speed) {
+        return object->config.get().opt_float_or_percent_nullable(key, 0).get_abs_value(base_speed);
+    };
+    if (object->config.has("small_perimeter_speed"))
+        smallPerimeterSpeedObj = small_speed("small_perimeter_speed", externalPerimeterSpeedObj);
+    if (object->config.has("small_support_perimeter_speed"))
+        smallSupportPerimeterSpeedObj = small_speed("small_support_perimeter_speed", supportSpeedObj);
     objMaxSpeed = std::max(perimeterSpeedObj, std::max(externalPerimeterSpeedObj, std::max(infillSpeedObj, std::max(solidInfillSpeedObj, std::max(topSolidInfillSpeedObj, std::max(supportSpeedObj, std::max(smallPerimeterSpeedObj, std::max(smallSupportPerimeterSpeedObj, objMaxSpeed))))))));
     if (objMaxSpeed <= 0) objMaxSpeed = 250.;
     return objMaxSpeed;
@@ -4339,11 +4369,167 @@ ModelInstanceEPrintVolumeState ModelInstance::calc_print_volume_state(const Buil
            inside_outside == INSIDE ? ModelInstancePVS_Inside : ModelInstancePVS_Fully_Outside;
 }
 
+FacetPaintRevision::FacetPaintRevision(Pages input)
+    : pages(std::move(input)), used_states(size_t(EnforcerBlockerType::ExtruderMax) + 1, false)
+{
+    for (const auto &page : pages) {
+        painted_roots += page->data.triangles_to_split.size();
+        for (size_t i = 0; i < used_states.size(); ++i)
+            if (page->data.used_states[i]) used_states[i] = true;
+    }
+}
+
+const TriangleSelector::TriangleSplittingData &FacetPaintRevision::flat() const
+{
+    std::call_once(m_flat_once, [this] {
+        TriangleSelector::TriangleSplittingData flat;
+        size_t bits = 0;
+        for (const auto &page : pages) bits += page->data.bitstream.size();
+        flat.bitstream.reserve(bits);
+        flat.triangles_to_split.reserve(painted_roots);
+        for (const auto &page : pages) {
+            const int offset = int(flat.bitstream.size());
+            const auto &part = page->data;
+            for (const auto &entry : part.triangles_to_split)
+                flat.triangles_to_split.emplace_back(entry.triangle_idx, offset + entry.bitstream_start_idx);
+            flat.bitstream.insert(flat.bitstream.end(), part.bitstream.begin(), part.bitstream.end());
+        }
+        flat.used_states = used_states;
+        m_flat = std::move(flat);
+    });
+    return m_flat;
+}
+
+static std::shared_ptr<const FacetPaintRevision> copy_paint_pages(
+    const TriangleSelector::TriangleSplittingData &data, size_t original_triangles)
+{
+    constexpr size_t page_size = TriangleSelector::paint_page_size;
+    const auto &map = data.triangles_to_split;
+    if (!map.empty() && (map.front().triangle_idx < 0 || size_t(map.back().triangle_idx) >= original_triangles))
+        return {};
+    FacetPaintRevision::Pages pages((original_triangles + page_size - 1) / page_size);
+    const auto empty_page = std::make_shared<const FacetPaintPage>();
+    // Each worker reads a disjoint span of a validated import and owns its output.
+    tbb::parallel_for(size_t(0), pages.size(), [&](size_t idx) {
+        auto before = [](const auto &entry, size_t key) { return size_t(entry.triangle_idx) < key; };
+        auto first = std::lower_bound(map.begin(), map.end(), idx * page_size, before);
+        auto last = std::lower_bound(first, map.end(), (idx + 1) * page_size, before);
+        if (first == last) {
+            pages[idx] = empty_page;
+            return;
+        }
+        auto page = std::make_shared<FacetPaintPage>();
+        const int start = first->bitstream_start_idx;
+        const int end = last == map.end() ? int(data.bitstream.size()) : last->bitstream_start_idx;
+        page->data.bitstream.assign(data.bitstream.begin() + start, data.bitstream.begin() + end);
+        page->data.triangles_to_split.reserve(size_t(last - first));
+        for (auto it = first; it != last; ++it)
+            page->data.triangles_to_split.emplace_back(it->triangle_idx, it->bitstream_start_idx - start);
+        if (page->data.update_used_states(0))
+            pages[idx] = std::move(page);
+    });
+    if (std::find(pages.begin(), pages.end(), nullptr) != pages.end())
+        return {};
+    return std::make_shared<FacetPaintRevision>(std::move(pages));
+}
+
+std::shared_ptr<const FacetPaintRevision> painted_surface_revision(const FacetsAnnotation &annotation, size_t originals)
+{
+    if (annotation.paint_revision()) return annotation.paint_revision();
+    return copy_paint_pages(annotation.get_data(), originals);
+}
+
+void FacetsAnnotation::prepare_paint_pages(size_t originals)
+{
+    if (!m_pages) {
+        m_pages = copy_paint_pages(m_data, originals);
+        if (m_pages) m_data = {};
+    }
+}
+
+std::vector<indexed_triangle_set> painted_surface_chunk(const TriangleMesh &mesh, const FacetPaintRevision &revision,
+                                                         size_t first_page, size_t end_page)
+{
+    constexpr size_t page_size = TriangleSelector::paint_page_size;
+    constexpr size_t states = size_t(EnforcerBlockerType::ExtruderMax) + 1;
+    assert(first_page < end_page && end_page <= revision.pages.size());
+    const size_t begin = first_page * page_size;
+    const size_t end = std::min(end_page * page_size, mesh.its.indices.size());
+    indexed_triangle_set local;
+    local.indices.reserve(end - begin);
+    std::unordered_map<int,int> vertices;
+    vertices.reserve(end - begin);
+    for (size_t root = begin; root < end; ++root) {
+        auto triangle = mesh.its.indices[root];
+        for (int k = 0; k < 3; ++k) {
+            const int v = triangle(k);
+            auto [it, added] = vertices.try_emplace(v, int(local.vertices.size()));
+            if (added) local.vertices.push_back(mesh.its.vertices[v]);
+            triangle(k) = it->second;
+        }
+        local.indices.push_back(triangle);
+    }
+    TriangleSelector::TriangleSplittingData encoded;
+    for (size_t p = first_page; p < end_page; ++p) {
+        const auto &page = revision.pages[p]->data;
+        const int bit_offset = int(encoded.bitstream.size());
+        for (const auto &entry : page.triangles_to_split)
+            encoded.triangles_to_split.emplace_back(entry.triangle_idx - int(begin), bit_offset + entry.bitstream_start_idx);
+        encoded.bitstream.insert(encoded.bitstream.end(), page.bitstream.begin(), page.bitstream.end());
+    }
+    std::vector<indexed_triangle_set> result(states);
+    if (encoded.triangles_to_split.empty()) {
+        result[0] = std::move(local);
+    } else {
+        // Reuse the native subdivision decoder. Adjacent chunks share the
+        // original edge coordinates; no editable geometry is created or moved.
+        TriangleMesh chunk(std::move(local));
+        TriangleSelector selector(chunk);
+        selector.deserialize(encoded, false);
+        selector.get_facets(result);
+    }
+    return result;
+}
+
+bool FacetsAnnotation::set_paint_pages(const TriangleSelector &selector)
+{
+    const auto &dirty = selector.dirty_model_pages();
+    if (selector.annotation_revision() != timestamp())
+        return false;
+    if (!m_pages || dirty.size() != m_pages->pages.size())
+        return set(selector);
+    auto pages = m_pages->pages;
+    std::vector<size_t> indices;
+    for (size_t idx = dirty.find_first(); idx != TriangleSelector::FacetMask::npos; idx = dirty.find_next(idx))
+        indices.push_back(idx);
+    // Each encoded page owns its bitstream. Readers keep the old revision until
+    // all replacements have completed and the new revision is published.
+    auto encode = [&](size_t i) {
+        const size_t idx = indices[i];
+        auto data = selector.serialize_page(idx);
+        if (data != pages[idx]->data) {
+            auto page = std::make_shared<FacetPaintPage>();
+            page->data = std::move(data);
+            pages[idx] = std::move(page);
+        }
+    };
+    if (indices.size() >= 4)
+        tbb::parallel_for(size_t(0), indices.size(), encode);
+    else
+        for (size_t i = 0; i < indices.size(); ++i) encode(i);
+    const bool changed = std::any_of(indices.begin(), indices.end(), [&](size_t idx) { return pages[idx] != m_pages->pages[idx]; });
+    if (changed) {
+        m_pages = std::make_shared<FacetPaintRevision>(std::move(pages));
+        touch();
+    }
+    return changed;
+}
+
 indexed_triangle_set FacetsAnnotation::get_facets(const ModelVolume& mv, EnforcerBlockerType type) const
 {
     TriangleSelector selector(mv.mesh());
     // Reset of TriangleSelector is done inside TriangleSelector's constructor, so we don't need it to perform it again in deserialize().
-    selector.deserialize(m_data, false);
+    selector.deserialize(get_data(), false);
     return selector.get_facets(type);
 }
 
@@ -4351,7 +4537,7 @@ indexed_triangle_set FacetsAnnotation::get_facets(const ModelVolume& mv, Enforce
 void FacetsAnnotation::get_facets(const ModelVolume& mv, std::vector<indexed_triangle_set>& facets_per_type) const
 {
     TriangleSelector selector(mv.mesh());
-    selector.deserialize(m_data, false);
+    selector.deserialize(get_data(), false);
     selector.get_facets(facets_per_type);
 }
 
@@ -4359,7 +4545,7 @@ void FacetsAnnotation::shift_states_above(const ModelVolume &mv, EnforcerBlocker
 {
     if (empty()) return;
     TriangleSelector selector(mv.mesh());
-    selector.deserialize(m_data, false);
+    selector.deserialize(get_data(), false);
     selector.shift_states_above(threshold, delta);
     this->set(selector);
 }
@@ -4368,7 +4554,7 @@ void FacetsAnnotation::remap_states(const ModelVolume &mv, const EnforcerBlocker
 {
     if (empty()) return;
     TriangleSelector selector(mv.mesh());
-    selector.deserialize(m_data, false);
+    selector.deserialize(get_data(), false);
     selector.remap_triangle_state(state_map);
     this->set(selector);
 }
@@ -4379,7 +4565,7 @@ void FacetsAnnotation::set_enforcer_block_type_limit(const ModelVolume  &mv,
                                                      EnforcerBlockerType replace_filament)
 {
     TriangleSelector selector(mv.mesh());
-    selector.deserialize(m_data, false, max_type, to_delete_filament, replace_filament);
+    selector.deserialize(get_data(), false, max_type, to_delete_filament, replace_filament);
     this->set(selector);
 }
 
@@ -4387,21 +4573,24 @@ indexed_triangle_set FacetsAnnotation::get_facets_strict(const ModelVolume& mv, 
 {
     TriangleSelector selector(mv.mesh());
     // Reset of TriangleSelector is done inside TriangleSelector's constructor, so we don't need it to perform it again in deserialize().
-    selector.deserialize(m_data, false);
+    selector.deserialize(get_data(), false);
     return selector.get_facets_strict(type);
 }
 
 bool FacetsAnnotation::has_facets(const ModelVolume& mv, EnforcerBlockerType type) const
 {
+    if (m_pages) {
+        const size_t index = size_t(type);
+        return index < m_pages->used_states.size() && m_pages->used_states[index];
+    }
     return TriangleSelector::has_facets(m_data, type);
 }
 
 bool FacetsAnnotation::set(const TriangleSelector& selector)
 {
     TriangleSelector::TriangleSplittingData sel_map = selector.serialize();
-    if (sel_map != m_data) {
-        m_data = std::move(sel_map);
-        this->touch();
+    if (sel_map != get_data()) {
+        set_data(std::move(sel_map));
         return true;
     }
     return false;
@@ -4409,8 +4598,8 @@ bool FacetsAnnotation::set(const TriangleSelector& selector)
 
 void FacetsAnnotation::reset()
 {
-    m_data.triangles_to_split.clear();
-    m_data.bitstream.clear();
+    m_pages.reset();
+    m_data = {};
     this->touch();
 }
 
@@ -4421,15 +4610,21 @@ std::string FacetsAnnotation::get_triangle_as_string(int triangle_idx) const
 {
     std::string out;
 
-    auto triangle_it = std::lower_bound(m_data.triangles_to_split.begin(), m_data.triangles_to_split.end(), triangle_idx, [](const TriangleSelector::TriangleBitStreamMapping &l, const int r) { return l.triangle_idx < r; });
-    if (triangle_it != m_data.triangles_to_split.end() && triangle_it->triangle_idx == triangle_idx) {
+    if (triangle_idx < 0)
+        return out;
+    const size_t page = size_t(triangle_idx) / TriangleSelector::paint_page_size;
+    if (m_pages && page >= m_pages->pages.size())
+        return out;
+    const auto &data = m_pages ? m_pages->pages[page]->data : m_data;
+    auto triangle_it = std::lower_bound(data.triangles_to_split.begin(), data.triangles_to_split.end(), triangle_idx, [](const TriangleSelector::TriangleBitStreamMapping &l, const int r) { return l.triangle_idx < r; });
+    if (triangle_it != data.triangles_to_split.end() && triangle_it->triangle_idx == triangle_idx) {
         int offset = triangle_it->bitstream_start_idx;
-        int end    = ++ triangle_it == m_data.triangles_to_split.end() ? int(m_data.bitstream.size()) : triangle_it->bitstream_start_idx;
+        int end    = ++ triangle_it == data.triangles_to_split.end() ? int(data.bitstream.size()) : triangle_it->bitstream_start_idx;
         while (offset < end) {
             int next_code = 0;
             for (int i=3; i>=0; --i) {
                 next_code = next_code << 1;
-                next_code |= int(m_data.bitstream[offset + i]);
+                next_code |= int(data.bitstream[offset + i]);
             }
             offset += 4;
 
@@ -4446,10 +4641,17 @@ std::string FacetsAnnotation::get_triangle_as_string(int triangle_idx) const
 void FacetsAnnotation::set_triangle_from_string(int triangle_id, const std::string& str)
 {
     assert(! str.empty());
+    if (m_pages) {
+        m_data = m_pages->flat();
+        m_pages.reset();
+    }
     assert(m_data.triangles_to_split.empty() || m_data.triangles_to_split.back().triangle_idx < triangle_id);
     m_data.triangles_to_split.emplace_back(triangle_id, int(m_data.bitstream.size()));
 
+    // Resize once per triangle. Inserting single bits updates the size and the last word for each of them.
     const size_t bitstream_start_idx = m_data.bitstream.size();
+    m_data.bitstream.resize(bitstream_start_idx + 4 * str.size());
+    size_t bit = bitstream_start_idx;
     for (auto it = str.crbegin(); it != str.crend(); ++it) {
         const char ch = *it;
         int dec = 0;
@@ -4462,7 +4664,7 @@ void FacetsAnnotation::set_triangle_from_string(int triangle_id, const std::stri
 
         // Convert to binary and append into code.
         for (int i = 0; i < 4; ++i)
-            m_data.bitstream.insert(m_data.bitstream.end(), bool(dec & (1 << i)));
+            m_data.bitstream[bit ++] = bool(dec & (1 << i));
     }
 
     if (!m_data.update_used_states(bitstream_start_idx)) {
@@ -4474,8 +4676,9 @@ void FacetsAnnotation::set_triangle_from_string(int triangle_id, const std::stri
 
 bool FacetsAnnotation::equals(const FacetsAnnotation &other) const
 {
-    const auto& data = other.get_data();
-    return (m_data == data);
+    if (m_pages && m_pages == other.m_pages)
+        return true;
+    return get_data() == other.get_data();
 }
 
 // Test whether the two models contain the same number of ModelObjects with the same set of IDs

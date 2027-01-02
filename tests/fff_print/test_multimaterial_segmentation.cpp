@@ -4,6 +4,7 @@
 #include <catch2/matchers/catch_matchers.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <string>
@@ -11,7 +12,9 @@
 #include "libslic3r/BoundingBox.hpp"
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/Model.hpp"
+#include "libslic3r/MultiMaterialSegmentation.hpp"
 #include "libslic3r/Print.hpp"
+#include "libslic3r/PrintBase.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/Surface.hpp"
 #include "libslic3r/TriangleMesh.hpp"
@@ -139,4 +142,50 @@ TEST_CASE("The maximum width of a segmented region limits how deep side paint re
             painted.merge(get_extents(region->slices.surfaces));
     REQUIRE(painted.defined);
     CHECK_THAT(unscale<double>(painted.size().x()), Catch::Matchers::WithinAbs(expected_depth, 0.1));
+}
+
+TEST_CASE("Segmentation by painting can be canceled at any time", "[MultiMaterialSegmentation]")
+{
+    constexpr int      filaments = 12;
+    DynamicPrintConfig config    = Test::multifilament_config(filaments, {
+        {"layer_height", "0.2"},
+        {"initial_layer_print_height", "0.2"},
+        {"gcode_comments", "1"}, // Match init_print so the second apply changes only the model.
+    });
+
+    Print print;
+    Model model;
+    Test::init_print({TriangleMesh(its_make_sphere(5., 0.03))}, print, model, config);
+    ModelVolume     &volume = *model.objects.front()->volumes.front();
+    TriangleSelector selector(volume.mesh());
+    // Every filament gets faces all over the sphere, so that all of them are projected at the same time.
+    for (int i = 0; i < int(volume.mesh().its.indices.size()); ++i)
+        if (const int filament = i / 50 % filaments; filament > 0)
+            selector.set_facet(i, EnforcerBlockerType(filament + 1));
+    REQUIRE(volume.mmu_segmentation_facets.set(selector));
+    print.apply(model, config);
+    PrintObject &object = *print.get_object(0);
+    object.slice();
+
+    std::atomic<int> calls{0};
+    multi_material_segmentation_by_painting(object, [&calls] { ++calls; });
+    const int all_calls = calls;
+    REQUIRE(all_calls > 0);
+
+    // Once canceled, a slice stays canceled.
+    constexpr int attempts = 60;
+    int           canceled = 0;
+    for (int attempt = 0; attempt < attempts; ++attempt) {
+        const int last_call = all_calls * attempt / attempts;
+        calls = 0;
+        try {
+            multi_material_segmentation_by_painting(object, [&calls, last_call] {
+                if (++calls > last_call)
+                    throw CanceledException();
+            });
+        } catch (const CanceledException &) {
+            ++canceled;
+        }
+    }
+    CHECK(canceled == attempts);
 }

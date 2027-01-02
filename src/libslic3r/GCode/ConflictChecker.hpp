@@ -91,9 +91,13 @@ public:
     float curBottomZ() const { return _curBottomZ; }
     LineWithIDs curLines() const
     {
-        auto [b, e] = curRange();
         LineWithIDs lines;
-        for (int i = b; i < e; ++i) {
+        append_lines(curRange(), lines);
+        return lines;
+    }
+    void append_lines(const std::pair<int, int> &range, LineWithIDs &lines) const
+    {
+        for (int i = range.first; i < range.second; ++i) {
             for (const ExtrusionPath &path : _piles[i].paths) {
                 if (path.is_force_no_extrusion() == false) {
                     Polyline check_polyline = path.polyline.to_polyline();
@@ -103,7 +107,6 @@ public:
                 }
             }
         }
-        return lines;
     }
 
     friend bool operator>(const LinesBucket &left, const LinesBucket &right) { return left._curBottomZ > right._curBottomZ; }
@@ -152,6 +155,8 @@ struct ConflictChecker
 {
     static ConflictResultOpt  find_inter_of_lines_in_diff_objs(PrintObjectPtrs objs, std::optional<const FakeWipeTower *> wtdptr);
     static ConflictComputeOpt find_inter_of_lines(const LineWithIDs &lines);
+    // Consumes the queue. Returns the conflict of the lowest step that has one, with its bottom z.
+    static std::optional<std::pair<ConflictComputeResult, float>> find_first_conflict(LinesBucketQueue &queue);
     static ConflictComputeOpt line_intersect(const LineWithID &l1, const LineWithID &l2);
 };
 

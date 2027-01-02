@@ -19,8 +19,13 @@
 #include "Utils.hpp"
 #include "PrintConfig.hpp"
 #include "TriangleMeshSlicer.hpp"
+#include "TriangleSelector.hpp"
+#include <map>
+#include <boost/container/small_vector.hpp>
 #include "Surface.hpp"
 #include "libslic3r.h"
+#include "ParallelForFirstError.hpp"
+#include "Workload.hpp"
 
 #include <numeric>
 #include <cmath>
@@ -29,6 +34,7 @@
 #include <cstdint>
 #include <cassert>
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <boost/container_hash/hash.hpp>
 #include <math.h>
@@ -40,6 +46,7 @@
 
 #include <boost/log/trivial.hpp>
 #include <tbb/parallel_for.h>
+#include <tbb/task_arena.h>
 #include <mutex>
 #include <boost/thread/lock_guard.hpp>
 #include <vector>
@@ -107,7 +114,7 @@ struct MMU_Graph
     struct Node
     {
         Vec2d             point;
-        std::list<size_t> arc_idxs;
+        boost::container::small_vector<size_t, 3> arc_idxs;
 
         void remove_edge(const size_t to_idx, MMU_Graph &graph)
         {
@@ -357,65 +364,36 @@ static Polygons colored_points_to_polygon(const std::vector<std::vector<ColoredL
     return out;
 }
 
-static std::vector<std::vector<const MMU_Graph::Arc *>> get_all_next_arcs(
-    const MMU_Graph &graph, std::vector<bool> &used_arcs, const Linef &process_line, const MMU_Graph::Arc &original_arc, const int color)
+// A continuation consists of exactly one unused arc. Most vertices have a
+// single valid exit, so only rank angles at actual forks. Preserve the input
+// order and the old angle sort (including its behavior for ties).
+static const MMU_Graph::Arc *get_next_arc(const MMU_Graph &graph, const std::vector<bool> &used_arcs,
+                                          const Linef &line, const MMU_Graph::Arc &original, int color)
 {
-    std::vector<std::vector<const MMU_Graph::Arc *>> all_next_arcs;
-    for (const size_t &arc_idx : graph.nodes[original_arc.to_idx].arc_idxs) {
-        std::vector<const MMU_Graph::Arc *> next_continue_arc;
-
-        const MMU_Graph::Arc &arc = graph.arcs[arc_idx];
-        if (graph.nodes[arc.to_idx].point == process_line.a || used_arcs[arc_idx]) continue;
-
-        if (original_arc.type == MMU_Graph::ARC_TYPE::BORDER && original_arc.color != color) continue;
-
-        if (arc.type == MMU_Graph::ARC_TYPE::BORDER && arc.color != color) continue;
-
-        Vec2d arc_line = graph.nodes[arc.to_idx].point - graph.nodes[arc.from_idx].point;
-        next_continue_arc.emplace_back(&arc);
-        all_next_arcs.emplace_back(next_continue_arc);
+    if (original.type == MMU_Graph::ARC_TYPE::BORDER && original.color != color)
+        return nullptr;
+    using Choice = std::pair<const MMU_Graph::Arc *, double>;
+    boost::container::small_vector<Choice, 3> choices;
+    for (size_t idx : graph.nodes[original.to_idx].arc_idxs) {
+        const auto &arc = graph.arcs[idx];
+        if (used_arcs[idx] || graph.nodes[arc.to_idx].point == line.a ||
+            (arc.type == MMU_Graph::ARC_TYPE::BORDER && arc.color != color))
+            continue;
+        choices.emplace_back(&arc, 0.);
     }
-    return all_next_arcs;
-}
-
-static std::vector<const MMU_Graph::Arc *> get_next_arc(
-    const MMU_Graph &graph, std::vector<bool> &used_arcs, const Linef &process_line, const MMU_Graph::Arc &original_arc, const int color)
-{
-    std::vector<const MMU_Graph::Arc *> res;
-
-    std::vector<std::vector<const MMU_Graph::Arc *>> all_next_arcs = get_all_next_arcs(graph, used_arcs, process_line, original_arc, color);
-    if (all_next_arcs.empty()) {
-        res.emplace_back(&original_arc);
-        return res;
+    if (choices.empty())
+        return nullptr;
+    if (choices.size() > 1) {
+        const Vec2d incoming = (line.a - line.b).normalized();
+        for (auto &[arc, angle] : choices) {
+            const Vec2d outgoing = (graph.nodes[arc->to_idx].point - graph.nodes[arc->from_idx].point).normalized();
+            angle = ::acos(std::clamp(outgoing.dot(incoming), -1.0, 1.0));
+            if (Slic3r::cross2(outgoing, incoming) < 0.0)
+                angle = 2.0 * (double) PI - angle;
+        }
+        std::sort(choices.begin(), choices.end(), [](const Choice &a, const Choice &b) { return a.second < b.second; });
     }
-
-    std::vector<std::pair<std::vector<const MMU_Graph::Arc *>, double>> sorted_arcs;
-    for (auto next_arc : all_next_arcs) {
-        if (next_arc.empty()) continue;
-
-        Vec2d process_line_vec_n   = (process_line.a - process_line.b).normalized();
-        Vec2d neighbour_line_vec_n = (graph.nodes[next_arc.back()->to_idx].point - graph.nodes[next_arc.back()->from_idx].point).normalized();
-
-        double angle = ::acos(std::clamp(neighbour_line_vec_n.dot(process_line_vec_n), -1.0, 1.0));
-        if (Slic3r::cross2(neighbour_line_vec_n, process_line_vec_n) < 0.0) angle = 2.0 * (double) PI - angle;
-
-        sorted_arcs.emplace_back(next_arc, angle);
-    }
-
-    std::sort(sorted_arcs.begin(), sorted_arcs.end(),
-              [](std::pair<std::vector<const MMU_Graph::Arc *>, double> &l, std::pair<std::vector<const MMU_Graph::Arc *>, double> &r) -> bool { return l.second < r.second; });
-
-    // Try to return left most edge witch is unused
-    for (auto &sorted_arc : sorted_arcs) {
-        if (size_t arc_idx = sorted_arc.first.back() - &graph.arcs.front(); !used_arcs[arc_idx]) return sorted_arc.first;
-    }
-
-    if (sorted_arcs.empty()) {
-        res.emplace_back(&original_arc);
-        return res;
-    }
-
-    return sorted_arcs.front().first;
+    return choices.front().first;
 }
 
 static bool is_profile_self_interaction(Polygon poly)
@@ -466,28 +444,15 @@ static std::vector<ExPolygons> extract_colored_segments(const MMU_Graph& graph, 
 
             Linef                 p_vec = process_line;
             const MMU_Graph::Arc *p_arc = &arc;
-            bool                  flag  = false;
             do {
-                std::vector<const MMU_Graph::Arc *> nexts = get_next_arc(graph, used_arcs, p_vec, *p_arc, arc.color);
-                for (auto next : nexts) {
-                    size_t next_arc_idx = next - &graph.arcs.front();
-                    if (used_arcs[next_arc_idx]) {
-                        flag = true;
-                        break;
-                    }
-                }
-
-                if (flag) break;
-
-                for (auto next : nexts) {
-                    size_t next_arc_idx = next - &graph.arcs.front();
-                    arc_id_to_face_lines.emplace_back(std::make_pair(next_arc_idx, Linef(graph.nodes[next->from_idx].point, graph.nodes[next->to_idx].point)));
-                    used_arcs[next_arc_idx] = true;
-                }
-
-                p_vec = Linef(graph.nodes[nexts.back()->from_idx].point, graph.nodes[nexts.back()->to_idx].point);
-                p_arc = nexts.back();
-
+                const auto *next = get_next_arc(graph, used_arcs, p_vec, *p_arc, arc.color);
+                if (!next)
+                    break;
+                const size_t idx = next - graph.arcs.data();
+                p_vec = Linef(graph.nodes[next->from_idx].point, graph.nodes[next->to_idx].point);
+                arc_id_to_face_lines.emplace_back(idx, p_vec);
+                used_arcs[idx] = true;
+                p_arc = next;
             } while (graph.nodes[p_arc->to_idx].point != start_p || !all_arc_used(graph.nodes[p_arc->to_idx]));
 
             if (Polygon poly = to_polygon(arc_id_to_face_lines); poly.is_counter_clockwise() && poly.is_valid()) {
@@ -1243,11 +1208,21 @@ static int color_penetration_layers(const ConfigOptionInt &penetration_layers, c
     return penetration_layers.value > 0 ? penetration_layers.value : shell_layers.value;
 }
 
+// The strict facets of a painted volume, split by state.
+struct PaintedFaces
+{
+    std::vector<std::vector<stl_triangle_vertex_indices>> per_state;
+    std::vector<stl_vertex>                               vertices;
+};
+using PaintedFacesPerVolume = std::map<const ModelVolume *, PaintedFaces>;
+
 // Returns segmentation of top and bottom layers based on painting in segmentation gizmos.
+// Takes the faces of the volumes that painted_faces holds out of it, and restores the paint of the others.
 static inline std::vector<std::vector<ExPolygons>> segmentation_top_and_bottom_layers(const PrintObject                                               &print_object,
                                                                                       const std::vector<ExPolygons>                                   &input_expolygons,
                                                                                       const std::function<ModelVolumeFacetsInfo(const ModelVolume &)> &extract_facets_info,
                                                                                       const size_t                                                     num_facets_states,
+                                                                                      PaintedFacesPerVolume                                          &&painted_faces,
                                                                                       const std::function<void()>                                     &throw_on_cancel_callback)
 {
     BOOST_LOG_TRIVIAL(debug) << "Print object segmentation - Segmentation of top and bottom layers in parallel - Begin";
@@ -1276,15 +1251,40 @@ static inline std::vector<std::vector<ExPolygons>> segmentation_top_and_bottom_l
         for (const ModelVolume *mv : print_object.model_object()->volumes)
             if (mv->is_model_part()) {
                 const Transform3d volume_trafo = object_trafo * mv->get_matrix();
-                for (size_t extruder_idx = 0; extruder_idx < num_facets_states; ++extruder_idx) {
-                    const indexed_triangle_set painted = extract_facets_info(*mv).facets_annotation.get_facets_strict(*mv, EnforcerBlockerType(extruder_idx));
-#ifdef MM_SEGMENTATION_DEBUG_TOP_BOTTOM
-                    {
-                        static int iRun = 0;
-                        its_write_obj(painted, debug_out_path("mm-painted-patch-%d-%d.obj", iRun ++, extruder_idx).c_str());
+                // One pass splits the faces by state. A query per state would restore the painted mesh every time.
+                PaintedFaces faces;
+                if (auto known = painted_faces.find(mv); known != painted_faces.end())
+                    faces = std::move(known->second);
+                else {
+                    TriangleSelector selector(mv->mesh());
+                    selector.deserialize(extract_facets_info(*mv).facets_annotation.get_data(), false);
+                    faces.vertices = selector.get_facets_strict(num_facets_states, faces.per_state);
+                }
+                auto &[faces_per_state, vertices] = faces;
+                std::vector<size_t> painted_states;
+                size_t              most_faces = 0;
+                for (size_t extruder_idx = 0; extruder_idx < num_facets_states; ++extruder_idx)
+                    if (const size_t faces = faces_per_state[extruder_idx].size(); faces > 0) {
+                        painted_states.emplace_back(extruder_idx);
+                        most_faces = std::max(most_faces, faces);
                     }
+                // Every state is projected on its own, with the topology and the lines of its faces as scratch memory.
+                const size_t workers = scratch_workers(tbb::this_task_arena::max_concurrency(), painted_states.size(),
+                                                       vertices.size() * 64 + most_faces * 256, available_work_memory());
+                std::atomic<size_t> next_state{0};
+                parallel_for_first_error(workers, 1, [&](size_t) {
+                    for (size_t istate; (istate = next_state++) < painted_states.size();) {
+                        throw_on_cancel_callback();
+                        const size_t         extruder_idx = painted_states[istate];
+                        indexed_triangle_set painted;
+                        painted.indices  = std::move(faces_per_state[extruder_idx]);
+                        painted.vertices = vertices;
+#ifdef MM_SEGMENTATION_DEBUG_TOP_BOTTOM
+                        {
+                            static int iRun = 0;
+                            its_write_obj(painted, debug_out_path("mm-painted-patch-%d-%d.obj", iRun ++, extruder_idx).c_str());
+                        }
 #endif // MM_SEGMENTATION_DEBUG_TOP_BOTTOM
-                    if (! painted.indices.empty()) {
                         std::vector<Polygons> top, bottom;
                         if (!zs.empty() && is_volume_sinking(painted, volume_trafo)) {
                             std::vector<float> zs_sinking = {0.f};
@@ -1328,7 +1328,7 @@ static inline std::vector<std::vector<ExPolygons>> segmentation_top_and_bottom_l
                         merge(std::move(top),    top_raw[extruder_idx]);
                         merge(std::move(bottom), bottom_raw[extruder_idx]);
                     }
-                }
+                });
             }
     }
 
@@ -1997,7 +1997,7 @@ private:
 } // namespace
 
 static std::vector<std::vector<ExPolygons>> merge_segmented_layers(const std::vector<ExPolygons>              &input_expolygons,
-                                                                   const std::vector<std::vector<ExPolygons>> &segmented_regions,
+                                                                   std::vector<std::vector<ExPolygons>>      &&segmented_regions,
                                                                    std::vector<std::vector<ExPolygons>>      &&top_and_bottom_layers,
                                                                    const size_t                                num_facets_states,
                                                                    const std::function<void()>                &throw_on_cancel_callback)
@@ -2056,12 +2056,12 @@ static std::vector<std::vector<ExPolygons>> merge_segmented_layers(const std::ve
             std::vector<std::vector<ExPolygons>> tops(num_buckets, std::vector<ExPolygons>(num_facets_states));
             size_t                               piece_idx = 0;
             for (size_t extruder_id = 1; extruder_id < num_facets_states; ++extruder_id)
-                for (const ExPolygon &piece : segmented_regions[layer_idx][extruder_id])
-                    sides[bucket_of[root(piece_island[piece_idx++])]][extruder_id].emplace_back(piece);
+                for (ExPolygon &piece : segmented_regions[layer_idx][extruder_id])
+                    sides[bucket_of[root(piece_island[piece_idx++])]][extruder_id].emplace_back(std::move(piece));
             if (!top_and_bottom_layers.empty())
                 for (size_t color_idx = 0; color_idx < num_facets_states; ++color_idx)
-                    for (const ExPolygon &piece : top_and_bottom_layers[color_idx][layer_idx])
-                        tops[bucket_of[root(piece_island[piece_idx++])]][color_idx].emplace_back(piece);
+                    for (ExPolygon &piece : top_and_bottom_layers[color_idx][layer_idx])
+                        tops[bucket_of[root(piece_island[piece_idx++])]][color_idx].emplace_back(std::move(piece));
 
             // Side regions minus the top/bottom regions of every colour.
             std::vector<std::vector<ExPolygons>> merged(num_buckets, std::vector<ExPolygons>(num_facets_states));
@@ -2087,7 +2087,7 @@ static std::vector<std::vector<ExPolygons>> merge_segmented_layers(const std::ve
                     was_top_and_bottom_empty = merged[bucket][extruder_id].empty();
                 tbb::parallel_for(size_t(0), num_buckets, [&](size_t bucket) {
                     ExPolygons &region = merged[bucket][extruder_id];
-                    append(region, tops[bucket][extruder_id]);
+                    append(region, std::move(tops[bucket][extruder_id]));
                     if (!was_top_and_bottom_empty && !region.empty())
                         region = offset2_ex(union_ex(region), float(SCALED_EPSILON), -float(SCALED_EPSILON));
                 });
@@ -2207,13 +2207,15 @@ static ExPolygons segmentation_input_expolygons(const ExPolygons &slices)
 }
 
 // Splits each layer by the state of the nearest painted part of its contour, after projecting the painted facets of painted_volumes onto the contours.
+// Also returns the strict facets of these volumes if painted_faces is given, because restoring the paint of a dense mesh takes seconds.
 static std::vector<std::vector<ExPolygons>> segment_layers_by_painted_contours(const PrintObject                                               &print_object,
                                                                                const std::vector<ExPolygons>                                   &input_expolygons,
                                                                                const std::vector<BoundingBox>                                  &layer_bboxes,
                                                                                const std::vector<const ModelVolume *>                          &painted_volumes,
                                                                                const std::function<ModelVolumeFacetsInfo(const ModelVolume &)> &extract_facets_info,
                                                                                const size_t                                                     num_facets_states,
-                                                                               const std::function<void()>                                     &throw_on_cancel_callback)
+                                                                               const std::function<void()>                                     &throw_on_cancel_callback,
+                                                                                PaintedFacesPerVolume                                          *painted_faces = nullptr)
 {
     const size_t                          num_layers = input_expolygons.size();
     std::vector<std::vector<ExPolygons>>  segmented_regions(num_layers, std::vector<ExPolygons>(num_facets_states));
@@ -2227,7 +2229,8 @@ static std::vector<std::vector<ExPolygons>> segment_layers_by_painted_contours(c
     static int iRun = 0;
 #endif // MM_SEGMENTATION_DEBUG
 
-    for (size_t layer_idx = 0; layer_idx < num_layers; ++layer_idx) {
+    // A grid only reads finished outlines and boxes, so the layers are independent.
+    tbb::parallel_for(size_t(0), num_layers, [&](size_t layer_idx) {
         throw_on_cancel_callback();
         BoundingBox bbox = layer_bboxes[layer_idx];
         // Projected triangles could, in rare cases (as in GH issue #7299), belongs to polygons printed in the previous or the next layer.
@@ -2239,98 +2242,114 @@ static std::vector<std::vector<ExPolygons>> segment_layers_by_painted_contours(c
         bbox.offset(20 * SCALED_EPSILON);
         edge_grids[layer_idx].set_bbox(bbox);
         edge_grids[layer_idx].create(input_expolygons[layer_idx], coord_t(scale_(10.)));
-    }
+    });
 
     BOOST_LOG_TRIVIAL(debug) << "Print object segmentation - Projection of painted triangles - Begin";
     // The layers were sliced in this frame (belt rotation, remap and Z lift included), and it already centers the object.
     const Transform3d object_trafo = print_object.trafo_sliced();
     for (const ModelVolume *mv : painted_volumes) {
         const ModelVolumeFacetsInfo facets_info = extract_facets_info(*mv);
-        tbb::parallel_for(tbb::blocked_range<size_t>(1, num_facets_states), [&mv, &object_trafo, &facets_info, &layers, &edge_grids, &painted_lines, &painted_lines_mutex, &input_expolygons, &throw_on_cancel_callback](const tbb::blocked_range<size_t> &range) {
-            for (size_t extruder_idx = range.begin(); extruder_idx < range.end(); ++extruder_idx) {
-                throw_on_cancel_callback();
-                const indexed_triangle_set custom_facets = facets_info.facets_annotation.get_facets(*mv, EnforcerBlockerType(extruder_idx));
-                if (custom_facets.indices.empty())
+        // Read the same valid, unsplit leaves as TriangleSelector::get_facets.
+        // Decode once per volume. Avoid a full selector, vertex map and copied
+        // mesh per filament (including unused slots) on densely painted plates.
+        struct ProjectionSelector final : TriangleSelector {
+            using TriangleSelector::TriangleSelector;
+            size_t size() const { return m_triangles.size(); }
+            size_t color(size_t i) const {
+                const auto &t = m_triangles[i];
+                return t.valid() && !t.is_split() ? size_t(t.get_state()) : 0;
+            }
+            const Vec3f &position(size_t i, int corner) const {
+                return m_vertices[m_triangles[i].verts_idxs[corner]].v;
+            }
+        };
+        throw_on_cancel_callback();
+        ProjectionSelector selector(mv->mesh());
+        selector.deserialize(facets_info.facets_annotation.get_data(), false);
+        if (painted_faces != nullptr) {
+            PaintedFaces &faces = (*painted_faces)[mv];
+            faces.vertices = selector.get_facets_strict(num_facets_states, faces.per_state);
+        }
+        const Transform3f tr = (object_trafo * mv->get_matrix()).cast<float>();
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, selector.size(), 512), [&](const tbb::blocked_range<size_t> &range) {
+            throw_on_cancel_callback();
+            for (size_t facet_idx = range.begin(); facet_idx < range.end(); ++facet_idx) {
+                const size_t extruder_idx = selector.color(facet_idx);
+                if (extruder_idx == 0 || extruder_idx >= num_facets_states)
+                    continue;
+                float min_z = std::numeric_limits<float>::max();
+                float max_z = std::numeric_limits<float>::lowest();
+
+                std::array<Vec3f, 3> facet;
+                for (int p_idx = 0; p_idx < 3; ++p_idx) {
+                    facet[p_idx] = tr * selector.position(facet_idx, p_idx);
+                    max_z        = std::max(max_z, facet[p_idx].z());
+                    min_z        = std::min(min_z, facet[p_idx].z());
+                }
+
+                if (is_equal(min_z, max_z))
                     continue;
 
-                const Transform3f tr = (object_trafo * mv->get_matrix()).cast<float>();
-                tbb::parallel_for(tbb::blocked_range<size_t>(0, custom_facets.indices.size()), [&tr, &custom_facets, &layers, &edge_grids, &input_expolygons, &painted_lines, &painted_lines_mutex, &extruder_idx](const tbb::blocked_range<size_t> &range) {
-                    for (size_t facet_idx = range.begin(); facet_idx < range.end(); ++facet_idx) {
-                        float min_z = std::numeric_limits<float>::max();
-                        float max_z = std::numeric_limits<float>::lowest();
+                // Sort the vertices by z-axis for simplification of projected_facet on slices
+                std::sort(facet.begin(), facet.end(), [](const Vec3f &p1, const Vec3f &p2) { return p1.z() < p2.z(); });
 
-                        std::array<Vec3f, 3> facet;
-                        for (int p_idx = 0; p_idx < 3; ++p_idx) {
-                            facet[p_idx] = tr * custom_facets.vertices[custom_facets.indices[facet_idx](p_idx)];
-                            max_z        = std::max(max_z, facet[p_idx].z());
-                            min_z        = std::min(min_z, facet[p_idx].z());
-                        }
+                // Find lowest slice not below the triangle.
+                auto first_layer = std::upper_bound(layers.begin(), layers.end(), float(min_z - EPSILON),
+                                                    [](float z, const Layer *l1) { return z < l1->slice_z; });
+                auto last_layer  = std::upper_bound(layers.begin(), layers.end(), float(max_z + EPSILON),
+                                                   [](float z, const Layer *l1) { return z < l1->slice_z; });
+                --last_layer;
 
-                        if (is_equal(min_z, max_z))
-                            continue;
+                for (auto layer_it = first_layer; layer_it != (last_layer + 1); ++layer_it) {
+                    const Layer *layer     = *layer_it;
+                    size_t       layer_idx = layer_it - layers.begin();
+                    if (input_expolygons[layer_idx].empty() || is_less(layer->slice_z, facet[0].z()) || is_less(facet[2].z(), layer->slice_z))
+                        continue;
 
-                        // Sort the vertices by z-axis for simplification of projected_facet on slices
-                        std::sort(facet.begin(), facet.end(), [](const Vec3f &p1, const Vec3f &p2) { return p1.z() < p2.z(); });
+                    // https://kandepet.com/3d-printing-slicing-3d-objects/
+                    float t            = (float(layer->slice_z) - facet[0].z()) / (facet[2].z() - facet[0].z());
+                    Vec3f line_start_f = facet[0] + t * (facet[2] - facet[0]);
+                    Vec3f line_end_f;
 
-                        // Find lowest slice not below the triangle.
-                        auto first_layer = std::upper_bound(layers.begin(), layers.end(), float(min_z - EPSILON),
-                                                            [](float z, const Layer *l1) { return z < l1->slice_z; });
-                        auto last_layer  = std::upper_bound(layers.begin(), layers.end(), float(max_z + EPSILON),
-                                                           [](float z, const Layer *l1) { return z < l1->slice_z; });
-                        --last_layer;
-
-                        for (auto layer_it = first_layer; layer_it != (last_layer + 1); ++layer_it) {
-                            const Layer *layer     = *layer_it;
-                            size_t       layer_idx = layer_it - layers.begin();
-                            if (input_expolygons[layer_idx].empty() || is_less(layer->slice_z, facet[0].z()) || is_less(facet[2].z(), layer->slice_z))
-                                continue;
-
-                            // https://kandepet.com/3d-printing-slicing-3d-objects/
-                            float t            = (float(layer->slice_z) - facet[0].z()) / (facet[2].z() - facet[0].z());
-                            Vec3f line_start_f = facet[0] + t * (facet[2] - facet[0]);
-                            Vec3f line_end_f;
-
-                            // BBS: When one side of a triangle coincides with the slice_z.
-                            if ((is_equal(facet[0].z(), facet[1].z()) && is_equal(facet[1].z(), layer->slice_z))
-                                || (is_equal(facet[1].z(), facet[2].z()) && is_equal(facet[1].z(), layer->slice_z))) {
-                                line_end_f = facet[1];
-                            }
-                            else if (facet[1].z() > layer->slice_z) {
-                                // [P0, P2] and [P0, P1]
-                                float t1   = (float(layer->slice_z) - facet[0].z()) / (facet[1].z() - facet[0].z());
-                                line_end_f = facet[0] + t1 * (facet[1] - facet[0]);
-                            } else {
-                                // [P0, P2] and [P1, P2]
-                                float t2   = (float(layer->slice_z) - facet[1].z()) / (facet[2].z() - facet[1].z());
-                                line_end_f = facet[1] + t2 * (facet[2] - facet[1]);
-                            }
-
-                            Line line_to_test(Point(scale_(line_start_f.x()), scale_(line_start_f.y())),
-                                              Point(scale_(line_end_f.x()), scale_(line_end_f.y())));
-
-                            // BoundingBoxes for EdgeGrids are computed from printable regions. It is possible that the painted line (line_to_test) could
-                            // be outside EdgeGrid's BoundingBox, for example, when the negative volume is used on the painted area (GH #7618).
-                            // To ensure that the painted line is always inside EdgeGrid's BoundingBox, it is clipped by EdgeGrid's BoundingBox in cases
-                            // when any of the endpoints of the line are outside the EdgeGrid's BoundingBox.
-                            BoundingBox edge_grid_bbox = edge_grids[layer_idx].bbox();
-                            edge_grid_bbox.offset(10 * scale_(EPSILON));
-                            if (!edge_grid_bbox.contains(line_to_test.a) || !edge_grid_bbox.contains(line_to_test.b)) {
-                                // If the painted line (line_to_test) is entirely outside EdgeGrid's BoundingBox, skip this painted line.
-                                if (!edge_grid_bbox.overlap(BoundingBox(Points{line_to_test.a, line_to_test.b})) ||
-                                    !line_to_test.clip_with_bbox(edge_grid_bbox))
-                                    continue;
-                            }
-
-                            size_t mutex_idx = layer_idx & 0x3F;
-                            assert(mutex_idx < painted_lines_mutex.size());
-
-                            PaintedLineVisitor visitor(edge_grids[layer_idx], painted_lines[layer_idx], painted_lines_mutex[mutex_idx], 16);
-                            visitor.line_to_test = line_to_test;
-                            visitor.color        = int(extruder_idx);
-                            edge_grids[layer_idx].visit_cells_intersecting_line(line_to_test.a, line_to_test.b, visitor);
-                        }
+                    // BBS: When one side of a triangle coincides with the slice_z.
+                    if ((is_equal(facet[0].z(), facet[1].z()) && is_equal(facet[1].z(), layer->slice_z))
+                        || (is_equal(facet[1].z(), facet[2].z()) && is_equal(facet[1].z(), layer->slice_z))) {
+                        line_end_f = facet[1];
                     }
-                }); // end of parallel_for
+                    else if (facet[1].z() > layer->slice_z) {
+                        // [P0, P2] and [P0, P1]
+                        float t1   = (float(layer->slice_z) - facet[0].z()) / (facet[1].z() - facet[0].z());
+                        line_end_f = facet[0] + t1 * (facet[1] - facet[0]);
+                    } else {
+                        // [P0, P2] and [P1, P2]
+                        float t2   = (float(layer->slice_z) - facet[1].z()) / (facet[2].z() - facet[1].z());
+                        line_end_f = facet[1] + t2 * (facet[2] - facet[1]);
+                    }
+
+                    Line line_to_test(Point(scale_(line_start_f.x()), scale_(line_start_f.y())),
+                                      Point(scale_(line_end_f.x()), scale_(line_end_f.y())));
+
+                    // BoundingBoxes for EdgeGrids are computed from printable regions. It is possible that the painted line (line_to_test) could
+                    // be outside EdgeGrid's BoundingBox, for example, when the negative volume is used on the painted area (GH #7618).
+                    // To ensure that the painted line is always inside EdgeGrid's BoundingBox, it is clipped by EdgeGrid's BoundingBox in cases
+                    // when any of the endpoints of the line are outside the EdgeGrid's BoundingBox.
+                    BoundingBox edge_grid_bbox = edge_grids[layer_idx].bbox();
+                    edge_grid_bbox.offset(10 * scale_(EPSILON));
+                    if (!edge_grid_bbox.contains(line_to_test.a) || !edge_grid_bbox.contains(line_to_test.b)) {
+                        // If the painted line (line_to_test) is entirely outside EdgeGrid's BoundingBox, skip this painted line.
+                        if (!edge_grid_bbox.overlap(BoundingBox(Points{line_to_test.a, line_to_test.b})) ||
+                            !line_to_test.clip_with_bbox(edge_grid_bbox))
+                            continue;
+                    }
+
+                    size_t mutex_idx = layer_idx & 0x3F;
+                    assert(mutex_idx < painted_lines_mutex.size());
+
+                    PaintedLineVisitor visitor(edge_grids[layer_idx], painted_lines[layer_idx], painted_lines_mutex[mutex_idx], 16);
+                    visitor.line_to_test = line_to_test;
+                    visitor.color        = int(extruder_idx);
+                    edge_grids[layer_idx].visit_cells_intersecting_line(line_to_test.a, line_to_test.b, visitor);
+                }
             }
         }); // end of parallel_for
     }
@@ -2465,18 +2484,20 @@ std::vector<std::vector<ExPolygons>> segmentation_by_painting(const PrintObject 
     BOOST_LOG_TRIVIAL(debug) << "Print object segmentation - Slices preprocessing in parallel - End";
 
     std::vector<BoundingBox> layer_bboxes(num_layers);
-    for (size_t layer_idx = 0; layer_idx < num_layers; ++layer_idx) {
+    tbb::parallel_for(size_t(0), num_layers, [&](size_t layer_idx) {
         throw_on_cancel_callback();
         layer_bboxes[layer_idx] = get_extents(layers[layer_idx]->regions());
         layer_bboxes[layer_idx].merge(get_extents(input_expolygons[layer_idx]));
-    }
+    });
 
     std::vector<const ModelVolume *> model_parts;
     for (const ModelVolume *mv : print_object.model_object()->volumes)
         if (mv->is_model_part())
             model_parts.push_back(mv);
+    PaintedFacesPerVolume                painted_faces;
     std::vector<std::vector<ExPolygons>> segmented_regions = segment_layers_by_painted_contours(print_object, input_expolygons, layer_bboxes, model_parts,
-                                                                                               extract_facets_info, num_facets_states, throw_on_cancel_callback);
+                                                                                               extract_facets_info, num_facets_states, throw_on_cancel_callback,
+                                                                                               include_top_and_bottom_layers == IncludeTopAndBottomLayers::Yes ? &painted_faces : nullptr);
     throw_on_cancel_callback();
 
     if ((segmentation_max_width > 0.f || segmentation_interlocking_depth > 0.f) && !segmentation_interlocking_beam) {
@@ -2487,11 +2508,11 @@ std::vector<std::vector<ExPolygons>> segmentation_by_painting(const PrintObject 
     // The first index is extruder number (includes default extruder), and the second one is layer number
     std::vector<std::vector<ExPolygons>> top_and_bottom_layers;
     if (include_top_and_bottom_layers == IncludeTopAndBottomLayers::Yes) {
-        top_and_bottom_layers = segmentation_top_and_bottom_layers(print_object, input_expolygons, extract_facets_info, num_facets_states, throw_on_cancel_callback);
+        top_and_bottom_layers = segmentation_top_and_bottom_layers(print_object, input_expolygons, extract_facets_info, num_facets_states, std::move(painted_faces), throw_on_cancel_callback);
         throw_on_cancel_callback();
     }
 
-    std::vector<std::vector<ExPolygons>> segmented_regions_merged = merge_segmented_layers(input_expolygons, segmented_regions, std::move(top_and_bottom_layers), num_facets_states, throw_on_cancel_callback);
+    std::vector<std::vector<ExPolygons>> segmented_regions_merged = merge_segmented_layers(input_expolygons, std::move(segmented_regions), std::move(top_and_bottom_layers), num_facets_states, throw_on_cancel_callback);
     throw_on_cancel_callback();
 
 #ifdef MM_SEGMENTATION_DEBUG_REGIONS

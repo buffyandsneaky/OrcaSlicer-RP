@@ -15,9 +15,13 @@
 #include <cstdint>
 #include <functional>
 #include <iterator>
+#include <memory>
 #include <numeric>
 #include <tbb/blocked_range.h>
 #include <tbb/parallel_for.h>
+#include <tbb/parallel_reduce.h>
+#include <tbb/parallel_scan.h>
+#include <tbb/parallel_sort.h>
 #include <Eigen/Geometry>
 #include <libqhull_r/libqhull_r.h>
 #include <cstdio>
@@ -571,9 +575,33 @@ static std::vector<EdgeToFace> create_edge_map(
                 }
             }
     throw_on_cancel();
-    std::sort(edges_map.begin(), edges_map.end());
-
     return edges_map;
+}
+
+// Numbers the edges in their sorted order, where the one or two faces of an edge take the same number whichever comes
+// first. Sorts the edges. Returns false without a result if an edge has more than two faces.
+static bool assign_manifold_edge_ids(std::vector<EdgeToFace> &sorted, std::vector<Vec3i32> &out)
+{
+    tbb::parallel_sort(sorted.begin(), sorted.end());
+    const tbb::blocked_range<size_t> all(0, sorted.size(), 4096);
+    if (tbb::parallel_reduce(all, false,
+            [&sorted](const tbb::blocked_range<size_t> &range, bool found) {
+                for (size_t i = std::max<size_t>(range.begin(), 2); i < range.end() && ! found; ++ i)
+                    found = sorted[i] == sorted[i - 2];
+                return found;
+            }, std::logical_or<bool>()))
+        return false;
+    tbb::parallel_scan(all, 0,
+        [&sorted, &out](const tbb::blocked_range<size_t> &range, int num_edges, bool is_final) {
+            for (size_t i = range.begin(); i < range.end(); ++ i) {
+                if (i == 0 || ! (sorted[i] == sorted[i - 1]))
+                    ++ num_edges;
+                if (is_final)
+                    out[sorted[i].face](std::abs(sorted[i].face_edge) - 1) = num_edges - 1;
+            }
+            return num_edges;
+        }, std::plus<int>());
+    return true;
 }
 
 // Map from a face edge to a unique edge identifier or -1 if no neighbor exists.
@@ -584,6 +612,11 @@ static inline std::vector<Vec3i32> its_face_edge_ids_impl(const indexed_triangle
     std::vector<Vec3i32> out(its.indices.size(), Vec3i32(-1, -1, -1));
 
     std::vector<EdgeToFace> edges_map = create_edge_map(its, face_filter, throw_on_cancel);
+    if (assign_manifold_edge_ids(edges_map, out))
+        return out;
+    // The pairs of an edge with more than two faces depend on the order in which this sort leaves equal edges.
+    edges_map = create_edge_map(its, face_filter, throw_on_cancel);
+    std::sort(edges_map.begin(), edges_map.end());
 
     // Assign a unique common edge id to touching triangle edges.
     int num_edges = 0;
@@ -1365,18 +1398,20 @@ indexed_triangle_set its_convex_hull(const std::vector<Vec3f> &pts)
         orgQhull::Qhull qhull;
         qhull.disableOutputStream(); // we want qhull to be quiet
     #if ! REALfloat
-        std::vector<realT> src_vertices;
+        // Not a vector, which would first clear the memory on one thread.
+        std::unique_ptr<realT[]> src_vertices;
     #endif
         try {
     #if REALfloat
             qhull.runQhull("", 3, (int)pts.size(), (const realT*)(pts.front().data()), "Qt");
     #else
-            src_vertices.reserve(pts.size() * 3);
-            // We will now fill the vector with input points for computation:
-            for (const stl_vertex &v : pts)
-                for (int i = 0; i < 3; ++ i)
-                    src_vertices.emplace_back(v(i));
-            qhull.runQhull("", 3, (int)src_vertices.size() / 3, src_vertices.data(), "Qt");
+            src_vertices.reset(new realT[pts.size() * 3]);
+            tbb::parallel_for(tbb::blocked_range<size_t>(0, pts.size(), 32768), [&pts, &src_vertices](const tbb::blocked_range<size_t> &range) {
+                for (size_t i = range.begin(); i < range.end(); ++ i)
+                    for (int j = 0; j < 3; ++ j)
+                        src_vertices[i * 3 + j] = pts[i](j);
+            });
+            qhull.runQhull("", 3, (int)pts.size(), src_vertices.get(), "Qt");
     #endif
         } catch (...) {
             BOOST_LOG_TRIVIAL(error) << "its_convex_hull: Unable to create convex hull";
@@ -1614,7 +1649,8 @@ void VertexFaceIndex::create(const indexed_triangle_set &its)
 
 std::vector<Vec3i32> its_face_neighbors(const indexed_triangle_set &its)
 {
-    return create_face_neighbors_index(ex_seq, its);
+    // Both give the same neighbors. A few faces are not worth starting tasks.
+    return its.indices.size() < 4096 ? create_face_neighbors_index(ex_seq, its) : create_face_neighbors_index(ex_tbb, its);
 }
 
 std::vector<Vec3i32> its_face_neighbors_par(const indexed_triangle_set &its)
@@ -1624,14 +1660,100 @@ std::vector<Vec3i32> its_face_neighbors_par(const indexed_triangle_set &its)
 
 std::vector<Vec3f> its_face_normals(const indexed_triangle_set &its) 
 {
-    std::vector<Vec3f> normals;
-    normals.reserve(its.indices.size());
-    for (stl_triangle_vertex_indices face : its.indices)
-        normals.push_back(its_face_normal(its, face));
+    std::vector<Vec3f> normals(its.indices.size());
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, normals.size(), 4096), [&its, &normals](const tbb::blocked_range<size_t> &range) {
+        for (size_t i = range.begin(); i != range.end(); ++ i)
+            normals[i] = its_face_normal(its, its.indices[i]);
+    });
     return normals;
 }
 
-std::vector<Vec3f> its_smooth_corner_normals(const indexed_triangle_set &its, double threshold_degrees)
+// Turns each face whose tilt against a much thicker face may be only the rounding of its vertices to the direction of that
+// face, keeping its length. It spreads from the thicker face across shared edges, the thickest faces first.
+static void align_thin_faces(const indexed_triangle_set &its, const VertexFaceIndex &vertex_faces, double max_degrees, double rounding,
+                             std::vector<Vec3d> &area_normals)
+{
+    // Faces of similar thickness are left alone, so a finely tessellated curve keeps its shape.
+    constexpr double min_thickness_ratio = 10.;
+    // Coordinates are floats, so an offset of exactly one rounding step can read slightly longer.
+    const double     max_offset          = 1.1 * rounding;
+    const size_t     num_faces           = its.indices.size();
+    // The height over the longest side, 0 for the faces to leave out: degenerate, or with NaN or infinite coordinates.
+    std::vector<double> thickness(num_faces, 0.);
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, num_faces), [&](const tbb::blocked_range<size_t> &range) {
+        for (size_t f = range.begin(); f < range.end(); ++f)
+            if (const double double_area = area_normals[f].norm(); double_area > 0. && std::isfinite(double_area)) {
+                const stl_triangle_vertex_indices &face = its.indices[f];
+                double                             longest_squared = 0.;
+                for (int i = 0; i < 3; ++i)
+                    longest_squared = std::max(longest_squared, (its.vertices[face[(i + 1) % 3]].cast<double>() -
+                                                                 its.vertices[face[i]].cast<double>()).squaredNorm());
+                thickness[f] = double_area / std::sqrt(longest_squared);
+            }
+    });
+    // Looks an edge up at its vertex with fewer faces, so that a triangle fan costs a few comparisons per face.
+    const auto for_each_neighbor = [&its, &vertex_faces](size_t f, const auto &visit) {
+        const stl_triangle_vertex_indices &face = its.indices[f];
+        for (int i = 0; i < 3; ++i) {
+            int from = face[i];
+            int to   = face[(i + 1) % 3];
+            if (vertex_faces.count(from) > vertex_faces.count(to))
+                std::swap(from, to);
+            for (const size_t g : vertex_faces[from])
+                if (const stl_triangle_vertex_indices &other = its.indices[g]; g != f && (other[0] == to || other[1] == to || other[2] == to))
+                    visit(g);
+        }
+    };
+    const auto much_thinner = [&thickness](size_t f, size_t than) {
+        return thickness[f] > 0. && thickness[f] * min_thickness_ratio <= thickness[than];
+    };
+
+    std::vector<char> next_to_thin(num_faces, 0);
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, num_faces), [&](const tbb::blocked_range<size_t> &range) {
+        for (size_t f = range.begin(); f < range.end(); ++f)
+            if (thickness[f] > 0.) // A face that repeats the apex of a fan would scan the whole fan.
+                for_each_neighbor(f, [&, f](size_t g) { next_to_thin[f] |= char(much_thinner(g, f)); });
+    });
+    std::vector<size_t> sources;
+    for (size_t f = 0; f < num_faces; ++f)
+        if (next_to_thin[f])
+            sources.push_back(f);
+    // A face is aligned only to a thicker one, so by its turn as a source it has been aligned if it ever will be.
+    std::stable_sort(sources.begin(), sources.end(), [&thickness](size_t l, size_t r) { return thickness[l] > thickness[r]; });
+
+    std::vector<char>   settled(num_faces, 0);
+    std::vector<size_t> pending;
+    for (const size_t source : sources) {
+        if (settled[source])
+            continue;
+        settled[source]    = 1;
+        const Vec3d unit   = area_normals[source].normalized();
+        const Vec3d origin = its.vertices[its.indices[source][0]].cast<double>();
+        pending.assign(1, source);
+        while (!pending.empty()) {
+            const size_t f = pending.back();
+            pending.pop_back();
+            for_each_neighbor(f, [&](size_t g) {
+                if (settled[g] || !much_thinner(g, source))
+                    return;
+                const stl_triangle_vertex_indices &face = its.indices[g];
+                for (int i = 0; i < 3; ++i)
+                    if (std::abs((its.vertices[face[i]].cast<double>() - origin).dot(unit)) > max_offset)
+                        return;
+                // Rounding moves a vertex by up to 0.87 of the step, so the two ends of the thickness by less than twice it.
+                const double max_tilt    = std::min(max_degrees * PI / 180., 2. * rounding / thickness[g]);
+                const double double_area = area_normals[g].norm();
+                if (area_normals[g].dot(unit) < double_area * std::cos(max_tilt))
+                    return;
+                area_normals[g] = double_area * unit;
+                settled[g]      = 1;
+                pending.push_back(g);
+            });
+        }
+    }
+}
+
+std::vector<Vec3f> its_smooth_corner_normals(const indexed_triangle_set &its, double threshold_degrees, double rounding)
 {
     const size_t       num_faces = its.indices.size();
     std::vector<Vec3f> normals(3 * num_faces, Vec3f::Zero());
@@ -1651,6 +1773,8 @@ std::vector<Vec3f> its_smooth_corner_normals(const indexed_triangle_set &its, do
         }
     });
     const VertexFaceIndex vertex_faces(its);
+    if (rounding > 0.)
+        align_thin_faces(its, vertex_faces, threshold_degrees, rounding, area_normals);
 
     // Faces within merge_degrees of a group's first face join it; two groups whose first faces differ by an angle within
     // twice merge_degrees (plus slack_degrees for rounding) of the threshold compare face by face, so merging never

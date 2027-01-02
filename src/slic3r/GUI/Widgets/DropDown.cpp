@@ -100,6 +100,9 @@ void DropDown::Invalidate(bool clear)
     }
     assert(selection < (int) items.size());
     need_sync = true;
+    // ORCA: the sub-list shares these items, so reset its selection with them
+    if (subDropDown)
+        subDropDown->Invalidate(clear);
 }
 
 void DropDown::SetSelection(int n)
@@ -630,14 +633,18 @@ void DropDown::messureSize()
         }
     }
     szContent.y *= std::min((size_t) 15, std::max(count, (size_t) 1));
-    szContent.y += items.size() > 15 ? rowSize.y / 2 : 0;
+    // ORCA: half row hints at more rows; count visible rows, as a group folds its items into one
+    szContent.y += count > 15 ? rowSize.y / 2 : 0;
     wxWindow::SetSize(szContent);
 #ifdef __WXGTK__
     // Gtk has a wrapper window for popup widget
     if (szContent.x > 0 && szContent.y > 0)
         gtk_window_resize (GTK_WINDOW (m_widget), szContent.x, szContent.y);
 #endif
-    if (!groups.empty() && subDropDown == nullptr) {
+    // SetSelection also measures a hidden sub-list after Invalidate(). Until
+    // hover selects a group it sees all the same groups as the main list.
+    // Only the main list owns a flyout, otherwise every refresh grows a chain.
+    if (!mainDropDown && !groups.empty() && subDropDown == nullptr) {
         subDropDown = new DropDown(items);
         subDropDown->mainDropDown = this;
         subDropDown->check_bitmap      = check_bitmap;

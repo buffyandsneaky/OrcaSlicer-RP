@@ -1,3 +1,4 @@
+#include "libslic3r/VirtualPrinter.hpp"
 #include "BackgroundSlicingProcess.hpp"
 #include "GUI_App.hpp"
 #include "GUI.hpp"
@@ -58,6 +59,7 @@
 
 #include "libslic3r_version.h"
 #include "slic3r/GUI/Plater.hpp"
+#include "SupportEngineering.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
 #include "libslic3r/GCode/GCodeStatistics.hpp"
 #include "libslic3r/PresetBundle.hpp"
@@ -259,7 +261,7 @@ void BackgroundSlicingProcess::process_fff()
         m_gcode_result->reset();
 
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(" %1%: gcode_result reseted, will start print::process") % __LINE__;
-        m_print->process();
+        m_fff_print->process_for_output();
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__
                                 << boost::format(" %1%: after print::process, send slicing complete event to gui...") % __LINE__;
         if (m_current_plate->get_real_filament_map_mode(preset_bundle.project_config) < FilamentMapMode::fmmManual) {
@@ -742,6 +744,8 @@ StringObjectException BackgroundSlicingProcess::validate(std::vector<StringObjec
     assert(m_print == m_fff_print);
 
     m_fff_print->set_machine(Machine::from_bambu_flag(GUI::wxGetApp().preset_bundle->is_bbl_vendor()));
+    if (auto error = GUI::SupportEngineering::fill_error(*m_current_plate); !error.empty())
+        return {error};
     return m_print->validate(warnings, collison_polygons, height_polygons);
 }
 
@@ -754,7 +758,10 @@ Print::ApplyStatus BackgroundSlicingProcess::apply(const Model& model, const Dyn
     // TODO: add partplate config
     DynamicPrintConfig new_config = config;
     new_config.apply(*m_current_plate->config());
-    Print::ApplyStatus invalidated = m_print->apply(model, new_config);
+    if (m_print == m_fff_print)
+        m_fff_print->set_machine(Machine::from_bambu_flag(GUI::wxGetApp().preset_bundle->is_bbl_vendor()));
+    auto filled = m_print == m_fff_print ? GUI::SupportEngineering::slicing_model(model, *m_current_plate) : nullptr;
+    Print::ApplyStatus invalidated = m_print->apply(filled ? *filled : model, new_config);
 
     // Orca: prevent resetting under gcode viewer mode
     if (invalidated != PrintBase::APPLY_STATUS_UNCHANGED) {
@@ -801,6 +808,7 @@ void BackgroundSlicingProcess::schedule_export(const std::string& path, bool exp
 
 void BackgroundSlicingProcess::schedule_upload(Slic3r::PrintHostJob upload_job)
 {
+    if (virtual_printer()) return;
     assert(m_export_path.empty());
     if (!m_export_path.empty())
         return;

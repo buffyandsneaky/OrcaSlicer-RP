@@ -1,10 +1,15 @@
 #include "MultiNozzleUtils.hpp"
+#include "FilamentGroupUtils.hpp"
+#include "LocalesUtils.hpp"
 #include "PrintConfig.hpp"
 #include "Config.hpp"
 #include "Utils.hpp"
+#include "MachineTopology.hpp"
 #include "ProjectTask.hpp" // Slic3r::FilamentInfo (StaticNozzleGroupResult / load_nozzle_infos_with_compatibility)
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <iomanip>
 #include <map>
@@ -13,7 +18,6 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <boost/log/trivial.hpp>
 #include <vector>
 #include <utility>
@@ -22,6 +26,194 @@
 
 namespace Slic3r { namespace MultiNozzleUtils {
 // ==================== tool function implementations ====================
+std::vector<std::string> nozzle_diameter_keys_for_filaments(const std::vector<std::string> &filament_diameter_map)
+{
+    std::vector<std::string> keys = filament_diameter_map;
+    for (std::string &key : keys) {
+        if (key.empty() || key.find(';') != std::string::npos)
+            continue;
+        const double diameter = string_to_double_decimal_point(key);
+        if (diameter > 0.)
+            key = format_diameter_to_str(diameter);
+    }
+    return keys;
+}
+
+std::vector<int> nozzle_addr_ids(const MachineTopology &topology, const std::vector<NozzleInfo> &nozzle_list)
+{
+    // build_nozzle_list() keeps the topology's order and ends each tool at its last installed nozzle, so the n-th entry
+    // of a tool in the list is the n-th nozzle of that tool in the topology.
+    std::vector<int>   addr_ids(nozzle_list.size(), -1);
+    std::map<int, int> entries_of_tool;
+    for (size_t i = 0; i < nozzle_list.size(); ++i) {
+        const int nth  = entries_of_tool[nozzle_list[i].extruder_id]++;
+        int       seen = 0;
+        for (const MachineTopology::Nozzle &position : topology.nozzles)
+            if (position.tool == nozzle_list[i].extruder_id && seen++ == nth) {
+                addr_ids[i] = position.addr_id;
+                break;
+            }
+    }
+    return addr_ids;
+}
+
+std::vector<int> rack_hotend_capacities(const MachineTopology &topology, const std::vector<NozzleInfo> &nozzle_list)
+{
+    const std::vector<int> addr_ids = nozzle_addr_ids(topology, nozzle_list);
+    std::vector<int>       capacities(nozzle_list.size(), 0);
+    for (size_t i = 0; i < nozzle_list.size(); ++i)
+        if (nozzle_list[i].installed)
+            capacities[i] = std::max(1, topology.lanes_feeding(nozzle_list[i].extruder_id, addr_ids[i] >= 0 ? addr_ids[i] : int(i)));
+    return capacities;
+}
+
+std::vector<FilamentGroupUtils::NozzleLoadedFilamentInfo> rack_loaded_filaments_by_group(
+    const MachineTopology &topology, const std::vector<NozzleInfo> &nozzle_list,
+    const std::vector<FilamentGroupUtils::NozzleLoadedFilamentInfo> &loaded_by_addr)
+{
+    std::vector<FilamentGroupUtils::NozzleLoadedFilamentInfo> loaded;
+    if (topology.tools.size() != 1)
+        return loaded;
+    const std::vector<int> addr_ids = nozzle_addr_ids(topology, nozzle_list);
+    for (FilamentGroupUtils::NozzleLoadedFilamentInfo info : loaded_by_addr) {
+        const auto hotend = std::find(addr_ids.begin(), addr_ids.end(), info.nozzle_id);
+        if (info.nozzle_id < 0 || hotend == addr_ids.end())
+            continue;
+        info.nozzle_id = nozzle_list[size_t(hotend - addr_ids.begin())].group_id;
+        loaded.emplace_back(std::move(info));
+    }
+    return loaded;
+}
+
+std::vector<int> add_virtual_rack_hotends(const MachineTopology           &topology,
+                                          std::vector<NozzleInfo>         &nozzle_list,
+                                          const std::vector<unsigned int> &used_filaments,
+                                          const std::vector<std::string>  &selected_nozzle_diameters,
+                                          const std::string               &default_diameter)
+{
+    const std::vector<int> real_capacities = rack_hotend_capacities(topology, nozzle_list);
+    auto nozzle_capacity = [&real_capacities](const NozzleInfo &nozzle) {
+        if (!nozzle.installed)
+            return 0;
+        // The appended virtual hotends come after the real ones and hold one filament each.
+        return nozzle.group_id >= 0 && size_t(nozzle.group_id) < real_capacities.size() ? real_capacities[size_t(nozzle.group_id)] : 1;
+    };
+    auto append_virtual_nozzle = [&nozzle_list](NozzleInfo virtual_nozzle) {
+        virtual_nozzle.group_id  = int(nozzle_list.size());
+        virtual_nozzle.installed = true;
+        nozzle_list.emplace_back(std::move(virtual_nozzle));
+    };
+
+    // Filaments given a size need room on hotends of that size; pad each size's shortfall from one of its real
+    // hotends (a Standard one if there is one).
+    std::map<std::string, int>        size_demand;
+    std::map<std::string, int>        size_supply;
+    std::map<std::string, NozzleInfo> size_source;
+    int                               unsized = 0;
+    for (unsigned int fil : used_filaments) {
+        const std::string &diameter = fil < selected_nozzle_diameters.size() ? selected_nozzle_diameters[fil] : std::string();
+        if (diameter.empty() || diameter.find(';') != std::string::npos)
+            ++unsized;
+        else
+            ++size_demand[format_diameter_to_str(string_to_double_decimal_point(diameter))];
+    }
+    for (const NozzleInfo &nozzle : nozzle_list) {
+        const int capacity = nozzle_capacity(nozzle);
+        if (capacity <= 0)
+            continue;
+        size_supply[nozzle.diameter] += capacity;
+        auto it = size_source.find(nozzle.diameter);
+        if (it == size_source.end() || (it->second.volume_type != NozzleVolumeType::nvtStandard && nozzle.volume_type == NozzleVolumeType::nvtStandard))
+            size_source[nozzle.diameter] = nozzle;
+    }
+    for (const auto &[diameter, demand] : size_demand) {
+        // No installed hotend of that size: nothing to copy, and the assignment reports it.
+        const auto source = size_source.find(diameter);
+        if (source == size_source.end())
+            continue;
+        for (int supplied = size_supply[diameter]; supplied < demand; ++supplied)
+            append_virtual_nozzle(source->second);
+    }
+    // The rest, unsized filaments included, take Standard hotends of the printer's own size.
+    auto usable = [&nozzle_list, &nozzle_capacity]() {
+        int count = 0;
+        for (const NozzleInfo &nozzle : nozzle_list)
+            count += nozzle_capacity(nozzle);
+        return count;
+    };
+    if (unsized > 0 && usable() < int(used_filaments.size())) {
+        NozzleInfo virtual_nozzle;
+        virtual_nozzle.diameter    = default_diameter;
+        virtual_nozzle.volume_type = NozzleVolumeType::nvtStandard;
+        virtual_nozzle.extruder_id = 0;
+        while (usable() < int(used_filaments.size()))
+            append_virtual_nozzle(virtual_nozzle);
+    }
+
+    std::vector<int> capacities(nozzle_list.size(), 0);
+    for (const NozzleInfo &nozzle : nozzle_list)
+        if (nozzle.group_id >= 0 && nozzle.group_id < int(nozzle_list.size()))
+            capacities[size_t(nozzle.group_id)] = nozzle_capacity(nozzle);
+    return capacities;
+}
+
+std::vector<double> missing_rack_nozzle_diameters(const MachineTopology &topology, const PrintConfig &print_config, const std::vector<unsigned int> &filament_ids)
+{
+    std::vector<double> missing;
+    std::vector<double> installed;
+    for (const MachineTopology::Nozzle &nozzle : topology.nozzles)
+        if (nozzle.installed)
+            installed.emplace_back(nozzle.diameter);
+    const std::vector<std::string> &selected = print_config.filament_diameter_map.values;
+    for (unsigned int filament_id : filament_ids) {
+        if (filament_id >= selected.size() || selected[filament_id].empty() || selected[filament_id].find(';') != std::string::npos)
+            continue;
+        const double wanted = string_to_double_decimal_point(selected[filament_id]);
+        if (wanted <= 0.)
+            continue;
+        const auto near = [wanted](double d) { return std::abs(d - wanted) < 0.001; };
+        if (std::none_of(installed.begin(), installed.end(), near) && std::none_of(missing.begin(), missing.end(), near))
+            missing.emplace_back(wanted);
+    }
+    std::sort(missing.begin(), missing.end());
+    return missing;
+}
+
+bool reported_hotend_present(uint64_t exist_bits, int id)
+{
+    if (id < 0 || id >= 64)
+        return true;
+    return ((exist_bits >> id) & 1u) != 0;
+}
+
+std::vector<int> place_rack_hotends(const std::vector<ReportedRackHotend> &hotends, int slot_count)
+{
+    std::vector<int> placed(size_t(std::max(slot_count, 0)), -1);
+    const auto in_rack = [&placed](int position) { return position >= 0 && position < int(placed.size()); };
+    for (size_t idx = 0; idx < hotends.size(); ++idx) {
+        const ReportedRackHotend &hotend = hotends[idx];
+        if (hotend.on_toolhead)
+            continue;
+        const int position = hotend.addr_id && in_rack(*hotend.addr_id) ? *hotend.addr_id : hotend.nozzle_id;
+        if (in_rack(position))
+            placed[size_t(position)] = int(idx);
+    }
+    for (size_t idx = 0; idx < hotends.size(); ++idx) {
+        const ReportedRackHotend &hotend = hotends[idx];
+        if (!hotend.on_toolhead)
+            continue;
+        int position = hotend.addr_id ? *hotend.addr_id : -1;
+        if (!in_rack(position)) {
+            const auto vacant = std::find(placed.begin(), placed.end(), -1);
+            if (vacant == placed.end())
+                continue;
+            position = int(vacant - placed.begin());
+        }
+        placed[size_t(position)] = int(idx);
+    }
+    return placed;
+}
+
 std::vector<NozzleInfo> build_nozzle_list(std::vector<NozzleGroupInfo> nozzle_groups)
 {
     std::vector<NozzleInfo> ret;
@@ -38,6 +230,32 @@ std::vector<NozzleInfo> build_nozzle_list(std::vector<NozzleGroupInfo> nozzle_gr
         }
     }
     return ret;
+}
+
+std::vector<NozzleInfo> build_nozzle_list(const MachineTopology &topology)
+{
+    const std::vector<MachineTopology::Nozzle> &nozzles = topology.nozzles;
+    std::vector<NozzleInfo>                     list;
+    list.reserve(nozzles.size());
+    for (size_t first = 0; first < nozzles.size();) {
+        // A tool's entries end at its last installed nozzle, or at its first nozzle when none is installed.
+        size_t next = first;
+        size_t last = first;
+        for (; next < nozzles.size() && nozzles[next].tool == nozzles[first].tool; ++next)
+            if (nozzles[next].installed)
+                last = next;
+        for (size_t n = first; n <= last; ++n) {
+            NozzleInfo info;
+            info.diameter    = format_diameter_to_str(nozzles[n].diameter);
+            info.volume_type = nozzles[n].flow_type;
+            info.extruder_id = nozzles[n].tool;
+            info.group_id    = int(list.size());
+            info.installed   = nozzles[n].installed;
+            list.emplace_back(std::move(info));
+        }
+        first = next;
+    }
+    return list;
 }
 
 std::vector<NozzleInfo> build_nozzle_list(double diameter, const std::vector<int>& filament_nozzle_map, const std::vector<int>& filament_volume_map, const std::vector<int>& filament_map)
@@ -241,6 +459,9 @@ bool LayeredNozzleGroupResult::are_filaments_same_extruder(int filament_id1, int
     std::optional<NozzleInfo> nozzle_info2 = get_nozzle_for_filament(filament_id2, layer_id);
 
     if (!nozzle_info1 || !nozzle_info2) return false;
+
+    if (_handle_nozzle_as_extruder)
+        return nozzle_info1->group_id == nozzle_info2->group_id;
 
     return nozzle_info1->extruder_id == nozzle_info2->extruder_id;
 }
@@ -464,6 +685,36 @@ const std::vector<int> &LayeredNozzleGroupResult::get_layer_filament_nozzle_map(
 }
 
 // ==================== filament-change-time model ====================
+namespace {
+
+// Filaments, extruders and AMS groups are numbered 0, 1, 2 ... in the simulation, so that every step only reads arrays.
+struct Numbers
+{
+    std::vector<int> ids;
+    int operator[](int id)
+    {
+        const auto it = std::find(ids.begin(), ids.end(), id);
+        if (it != ids.end())
+            return static_cast<int>(it - ids.begin());
+        ids.push_back(id);
+        return static_cast<int>(ids.size()) - 1;
+    }
+};
+
+// Filament location states
+enum class Location { IN_AMS, IN_SELECTOR, IN_EXTRUDER };
+struct FilamentState
+{
+    int      group{-1};                  // AMS group id
+    int      group_idx{0};
+    bool     preload{false};
+    bool     occupies_group{false};      // in the AMS channel of its group (IN_SELECTOR or IN_EXTRUDER)
+    Location location{Location::IN_AMS}; // every filament starts in the AMS
+    int      extruder_idx{-1};           // only valid when IN_EXTRUDER
+};
+
+} // namespace
+
 FilamentChangeSimResult simulate_filament_change_time(
     const std::vector<int>&           logical_filaments,
     const std::vector<NozzleInfo>&    nozzle_list,
@@ -486,108 +737,109 @@ FilamentChangeSimResult simulate_filament_change_time(
     const float load_selector_to_ext   = time_params.selector_load_time;
     const float unload_ext_to_selector = time_params.selector_unload_time;
 
-    // nozzle_id -> extruder_id
-    std::unordered_map<int, int> nozzle_to_extruder;
-    nozzle_to_extruder.reserve(nozzle_list.size());
-    for (const auto& nozzle : nozzle_list)
-        nozzle_to_extruder[nozzle.group_id] = nozzle.extruder_id;
+    const size_t seq_len = std::min(filament_change_seq.size(), nozzle_change_seq.size());
 
-    // filament_id -> AMS group
-    std::unordered_map<int, int> filament_to_group;
-    filament_to_group.reserve(logical_filaments.size());
+    Numbers nozzles, extruders;
+    std::vector<int> extruder_of_nozzle;
+    for (const auto& nozzle : nozzle_list) {
+        const size_t idx = nozzles[nozzle.group_id];
+        extruder_of_nozzle.resize(nozzles.ids.size());
+        extruder_of_nozzle[idx] = nozzle.extruder_id;
+    }
+    // Changes to a nozzle which is not in the list are left out.
+    const size_t known_nozzles = nozzles.ids.size();
+
+    Numbers filaments, groups;
+    std::vector<FilamentState> states;
+    const auto add_filament = [&](int filament_id, int group_id) -> int {
+        const int idx = filaments[filament_id];
+        if (static_cast<size_t>(idx) == states.size())
+            states.emplace_back();
+        FilamentState& state = states[idx];
+        state.group     = group_id;
+        state.group_idx = groups[group_id];
+        state.preload   = group_id >= 0 && group_id < static_cast<int>(ams_preload_enabled.size()) && ams_preload_enabled[group_id];
+        return idx;
+    };
     for (size_t i = 0; i < logical_filaments.size(); ++i)
-        filament_to_group[logical_filaments[i]] = group_of_filament[i];
+        add_filament(logical_filaments[i], group_of_filament[i]);
+    const size_t listed_filaments = states.size();
+    std::vector<int> filament_seq(seq_len);
+    for (size_t i = 0; i < seq_len; ++i) {
+        const int idx = filaments[filament_change_seq[i]];
+        filament_seq[i] = static_cast<size_t>(idx) < listed_filaments ? idx : add_filament(filament_change_seq[i], -1);
+    }
 
-    const auto get_group = [&](int filament_id) -> int {
-        auto it = filament_to_group.find(filament_id);
-        return it != filament_to_group.end() ? it->second : -1;
+    std::vector<int> group_occupancy(groups.ids.size(), 0); // filaments which occupy the AMS channel of the group
+    std::vector<int> extruder_filament;                     // extruder -> currently loaded filament, -1 if there is none
+    for (int extruder_id : extruder_of_nozzle)
+        extruders[extruder_id];
+    extruder_filament.assign(extruders.ids.size(), -1);
+
+    const auto occupy = [&](FilamentState& state) {
+        if (!state.occupies_group) {
+            state.occupies_group = true;
+            ++group_occupancy[state.group_idx];
+        }
     };
-
-    const auto is_preload_enabled = [&](int group_id) -> bool {
-        if (group_id < 0 || group_id >= static_cast<int>(ams_preload_enabled.size()))
-            return false;
-        return ams_preload_enabled[group_id];
+    const auto release = [&](FilamentState& state) {
+        if (state.occupies_group) {
+            state.occupies_group = false;
+            --group_occupancy[state.group_idx];
+        }
     };
-
-    // Filament location states
-    enum class Location { IN_AMS, IN_SELECTOR, IN_EXTRUDER };
-    std::unordered_map<int, Location> filament_location;  // filament_id -> current location
-    std::unordered_map<int, int>      filament_extruder;  // filament_id -> extruder it sits in (only valid when IN_EXTRUDER)
-    std::unordered_map<int, int>      extruder_filament;  // extruder_id -> currently loaded filament
-     // group_id -> filaments currently occupying that AMS channel (IN_SELECTOR or IN_EXTRUDER)
-    std::unordered_map<int, std::unordered_set<int>> ams_group_occupied;
-
-    filament_location.reserve(logical_filaments.size());
-    filament_extruder.reserve(logical_filaments.size());
-
-    // Initial state: every filament is in the AMS, every extruder is empty
-    for (int f : logical_filaments)
-        filament_location[f] = Location::IN_AMS;
 
     // Slicer-estimate simulator: use NozzleStatusRecorder to track what each nozzle/extruder holds during slicing
     NozzleStatusRecorder sliced_recorder;
 
-    const size_t seq_len = std::min(filament_change_seq.size(), nozzle_change_seq.size());
     double actual_time = 0.0;
     double sliced_time = 0.0;
 
     for (size_t i = 0; i < seq_len; ++i) {
-        int B         = filament_change_seq[i];
-        int nozzle_id = nozzle_change_seq[i];
+        const int nozzle_id = nozzle_change_seq[i];
+        const size_t nozzle_idx = nozzles[nozzle_id];
+        if (nozzle_idx >= known_nozzles) continue;
 
-        auto nozzle_iter = nozzle_to_extruder.find(nozzle_id);
-        if (nozzle_iter == nozzle_to_extruder.end()) continue;
-
-        int E = nozzle_iter->second; // target extruder
+        const int B = filament_seq[i];
+        const int E = extruders[extruder_of_nozzle[nozzle_idx]]; // target extruder
 
         // Step 0: compute the slicer-estimated time
         // Slicer estimate: simulate the slicer's view (no selector awareness);
         // count a load/unload when nozzle_in_extruder_change || filament_in_nozzle_change
         if (calc_sliced_time) {
-            int old_nozzle_in_E        = sliced_recorder.get_nozzle_in_extruder(E);
+            int old_nozzle_in_E        = sliced_recorder.get_nozzle_in_extruder(extruders.ids[E]);
             int old_filament_in_nozzle = sliced_recorder.get_filament_in_nozzle(nozzle_id);
             int old_filament_in_ext    = sliced_recorder.get_filament_in_nozzle(old_nozzle_in_E);
 
             bool nozzle_change   = (old_nozzle_in_E != nozzle_id);
-            bool filament_change = (old_filament_in_nozzle != B);
+            bool filament_change = (old_filament_in_nozzle != filament_change_seq[i]);
 
             if (nozzle_change || filament_change) {
                 if (old_filament_in_ext != -1)
                     sliced_time += time_params.standard_unload_time;
                 sliced_time += time_params.standard_load_time;
             }
-            sliced_recorder.set_nozzle_status(nozzle_id, B, E);
+            sliced_recorder.set_nozzle_status(nozzle_id, filament_change_seq[i], extruders.ids[E]);
         }
 
         // Step 1: find the filament A currently loaded in the target extruder E
-        int A = -1;
-        {
-            auto it = extruder_filament.find(E);
-            if (it != extruder_filament.end())
-                A = it->second;
-        }
-
-        int group_B = get_group(B);
-        int group_A = (A != -1) ? get_group(A) : -1;
+        const int      A       = extruder_filament[E];
+        FilamentState& state_B = states[B];
 
         // Step 2: clear B's AMS-channel occupancy
-        auto group_it = ams_group_occupied.find(group_B);
-        if (group_it != ams_group_occupied.end()) {
-            for (int X : group_it->second) {
-                if (X == B) continue;
-                // X shares B's AMS channel, retreat it to the AMS to make way
-                Location loc_X = filament_location[X];
-                if (loc_X == Location::IN_EXTRUDER) {
-                    actual_time += unload_ext_to_selector + unload_ams_to_selector;
-                    int E2 = filament_extruder[X];
-                    extruder_filament.erase(E2);
-                    filament_extruder.erase(X);
-                } else if (loc_X == Location::IN_SELECTOR) {
-                    actual_time += unload_ams_to_selector;
-                }
-                filament_location[X] = Location::IN_AMS;
+        for (size_t X = 0; group_occupancy[state_B.group_idx] > 0; ++X) {
+            FilamentState& state_X = states[X];
+            if (state_X.group_idx != state_B.group_idx || !state_X.occupies_group) continue;
+            release(state_X);
+            if (static_cast<int>(X) == B) continue;
+            // X shares B's AMS channel, retreat it to the AMS to make way
+            if (state_X.location == Location::IN_EXTRUDER) {
+                actual_time += unload_ext_to_selector + unload_ams_to_selector;
+                extruder_filament[state_X.extruder_idx] = -1;
+            } else if (state_X.location == Location::IN_SELECTOR) {
+                actual_time += unload_ams_to_selector;
             }
-            group_it->second.clear();
+            state_X.location = Location::IN_AMS;
         }
 
         // Step 3: A exits E (while A is still in the extruder)
@@ -595,28 +847,26 @@ FilamentChangeSimResult simulate_filament_change_time(
         // actual time = max(Step 3, Step 3.5)
         bool step3_executed = false;
         float step3_time = 0.0f;
-        if (A != -1 && A != B && filament_location[A] == Location::IN_EXTRUDER) {
-            if (is_preload_enabled(group_A) && group_A != group_B) {
+        const bool same_group = A != -1 && states[A].group == state_B.group;
+        if (A != -1 && A != B && states[A].location == Location::IN_EXTRUDER) {
+            FilamentState& state_A = states[A];
+            if (state_A.preload && !same_group) {
                 step3_time = unload_ext_to_selector;
-                filament_location[A] = Location::IN_SELECTOR;
+                state_A.location = Location::IN_SELECTOR;
             } else {
                 step3_time = unload_ext_to_selector + unload_ams_to_selector;
-                filament_location[A] = Location::IN_AMS;
-                ams_group_occupied[group_A].erase(A);
+                state_A.location = Location::IN_AMS;
+                release(state_A);
             }
-            extruder_filament.erase(E);
-            filament_extruder.erase(A);
+            extruder_filament[E] = -1;
             step3_executed = true;
         }
 
         float step3_5_time = 0.0f;
-        if (step3_executed &&
-            filament_location[B] == Location::IN_AMS &&
-            group_A != group_B &&
-            is_preload_enabled(group_B)) {
+        if (step3_executed && state_B.location == Location::IN_AMS && !same_group && state_B.preload) {
             step3_5_time = load_ams_to_selector;
-            filament_location[B] = Location::IN_SELECTOR;
-            ams_group_occupied[group_B].insert(B);
+            state_B.location = Location::IN_SELECTOR;
+            occupy(state_B);
         }
 
         actual_time += std::max(step3_time, step3_5_time);
@@ -625,30 +875,26 @@ FilamentChangeSimResult simulate_filament_change_time(
         // Step 6: pre-load the next filament C (in parallel with Step 4)
         // actual time = max(Step 4, Step 6)
         float step4_time = 0.0f;
-        Location loc_B = filament_location[B];
-        if (loc_B == Location::IN_AMS) {
+        if (state_B.location == Location::IN_AMS) {
             step4_time = load_ams_to_selector + load_selector_to_ext;
-        } else if (loc_B == Location::IN_SELECTOR) {
+        } else if (state_B.location == Location::IN_SELECTOR) {
             step4_time = load_selector_to_ext;
         }
 
         // Step 5: update state
-        extruder_filament[E]  = B;
-        filament_location[B]  = Location::IN_EXTRUDER;
-        filament_extruder[B]  = E;
-        ams_group_occupied[group_B].insert(B);
+        extruder_filament[E] = B;
+        state_B.location     = Location::IN_EXTRUDER;
+        state_B.extruder_idx = E;
+        occupy(state_B);
 
         float step6_time = 0.0f;
         if (i + 1 < seq_len) {
-            int C = filament_change_seq[i + 1];
-            int group_C = get_group(C);
-            if (filament_location[C] == Location::IN_AMS &&
-                group_C != group_B &&
-                is_preload_enabled(group_C) &&
-                ams_group_occupied[group_C].empty()) {
+            FilamentState& state_C = states[filament_seq[i + 1]];
+            if (state_C.location == Location::IN_AMS && state_C.group != state_B.group && state_C.preload &&
+                group_occupancy[state_C.group_idx] == 0) {
                 step6_time = load_ams_to_selector;
-                filament_location[C] = Location::IN_SELECTOR;
-                ams_group_occupied[group_C].insert(C);
+                state_C.location = Location::IN_SELECTOR;
+                occupy(state_C);
             }
         }
 

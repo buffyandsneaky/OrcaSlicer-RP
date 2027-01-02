@@ -9,6 +9,10 @@
 #include "libslic3r/Machine.hpp"
 #include <algorithm>
 #include <array>
+#include <fast_float/fast_float.h>
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_for.h>
+#include <tbb/task_arena.h>
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/algorithm/string/replace.hpp>
 #include <boost/log/trivial.hpp>
@@ -487,6 +491,52 @@ std::string CoolingBuffer::timer_setup(unsigned int extruder, const std::vector<
            float_to_string_decimal_point(m_config.use_relative_e_distances.value ? 0. : position[3]) + '\n';
 }
 
+namespace {
+
+int cooling_axis(char c)
+{
+    return (c >= 'X' && c <= 'Z') ? c - 'X' : c == 'E' ? 3 : c == 'F' ? 4 : c == 'I' ? 5 : c == 'J' ? 6 : -1;
+}
+
+// A move as the writer emits it: G0 to G3 with plain decimal numbers and no comment. Its numbers are found without the
+// state of the layer, so many lines can be read at a time. Every other line is left to the ordered parser.
+struct PlainMove
+{
+    const char *end;
+    float       values[7];
+    unsigned    mask;
+    unsigned    type;
+
+    void decode(const char *c)
+    {
+        static constexpr unsigned types[] = { CoolingLine::TYPE_G0, CoolingLine::TYPE_G1, CoolingLine::TYPE_G2, CoolingLine::TYPE_G3 };
+        type = 0;
+        mask = 0;
+        if (end - c < 3 || c[0] != 'G' || c[1] < '0' || c[1] > '3' || c[2] != ' ')
+            return;
+        const unsigned found = types[c[1] - '0'];
+        for (c += 3; c < end;) {
+            if (*c == ' ' || *c == '\t') {
+                ++ c;
+                continue;
+            }
+            const int axis = cooling_axis(*c ++);
+            if (axis < 0 || c == end || ! (*c == '-' || (*c >= '0' && *c <= '9')))
+                return;
+            double     value;
+            const auto parsed = fast_float::from_chars(c, end, value, fast_float::chars_format::fixed);
+            if (parsed.ec != std::errc() || (parsed.ptr != end && *parsed.ptr != ' ' && *parsed.ptr != '\t'))
+                return;
+            values[axis] = float(value);
+            mask |= 1u << axis;
+            c = parsed.ptr;
+        }
+        type = found;
+    }
+};
+
+} // namespace
+
 // Parse the layer G-code for the moves, which could be adjusted.
 // Return the list of parsed lines, bucketed by an extruder.
 std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(const std::string &gcode, std::vector<float> &current_pos)
@@ -521,18 +571,51 @@ std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(const std::
     std::string layer_start_setup = this->timer_setup(current_extruder, current_pos);
     m_timed_from = std::string::npos;
 
+    // Reused by all lines.
+    std::string            sline;
+    std::vector<float>     new_pos;
+    // The plain moves are read ahead, a bounded number of lines at a time.
+    std::vector<PlainMove> moves;
+    size_t                 next_move = 0, num_moves = 0;
+    const char *const      gcode_end = gcode.data() + gcode.size();
+    const bool             read_ahead = gcode.size() >= 32768 && tbb::this_task_arena::max_concurrency() > 1 && gcode.find('\0') == std::string::npos;
+
     for (; *line_start != 0; line_start = line_end)
     {
-        while (*line_end != '\n' && *line_end != 0)
-            ++ line_end;
-        // sline will not contain the trailing '\n'.
-        std::string sline(line_start, line_end);
+        PlainMove move;
+        if (read_ahead) {
+            if (next_move == num_moves) {
+                moves.resize(std::min<size_t>(8192, gcode.size() / 16));
+                next_move = num_moves = 0;
+                for (const char *c = line_start; num_moves < moves.size() && c < gcode_end;) {
+                    const char *eol = static_cast<const char*>(std::memchr(c, '\n', gcode_end - c));
+                    moves[num_moves ++].end = eol ? eol : gcode_end;
+                    c = eol ? eol + 1 : gcode_end;
+                }
+                tbb::parallel_for(tbb::blocked_range<size_t>(0, num_moves, 128), [&moves, line_start](const tbb::blocked_range<size_t> &range) {
+                    for (size_t i = range.begin(); i < range.end(); ++ i)
+                        moves[i].decode(i == 0 ? line_start : moves[i - 1].end + 1);
+                });
+            }
+            move = moves[next_move ++];
+        } else {
+            while (*line_end != '\n' && *line_end != 0)
+                ++ line_end;
+            move.end = line_end;
+            move.decode(line_start);
+        }
+        line_end = move.end;
+        // sline will not contain the trailing '\n'. It stays empty for a plain move, which carries no markers.
+        sline.assign(line_start, move.type ? line_start : line_end);
         // CoolingLine will contain the trailing '\n'.
         if (*line_end == '\n')
             ++ line_end;
         CoolingLine line(0, line_start - gcode.c_str(), line_end - gcode.c_str());
-        this->remember_motion_setting(sline);
-        if (boost::starts_with(sline, "G0 "))
+        if (! move.type)
+            this->remember_motion_setting(sline);
+        if (move.type)
+            line.type = move.type;
+        else if (boost::starts_with(sline, "G0 "))
             line.type = CoolingLine::TYPE_G0;
         else if (boost::starts_with(sline, "G1 "))
             line.type = CoolingLine::TYPE_G1;
@@ -548,8 +631,24 @@ std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(const std::
             if (m_config.use_relative_e_distances.value)
                 // Reset extruder accumulator before the copy, so a line without an E word does not repeat the last one.
                 current_pos[3] = 0.f;
-            std::vector<float> new_pos(current_pos);
-            const char *c = sline.data() + 3;
+            new_pos = current_pos;
+            const auto set_axis = [&line, &new_pos, &current_pos](size_t axis, float value) {
+                new_pos[axis] = value;
+                if (axis == 4) {
+                    // Convert mm/min to mm/sec.
+                    new_pos[4] /= 60.f;
+                    if ((line.type & CoolingLine::TYPE_G92) == 0)
+                        // This is G0 or G1 line and it sets the feedrate. This mark is used for reducing the duplicate F calls.
+                        line.type |= CoolingLine::TYPE_HAS_F;
+                } else if (axis == 5 || axis == 6) {
+                    // BBS: get position of arc center
+                    new_pos[axis] += current_pos[axis - 5];
+                }
+            };
+            for (size_t axis = 0; move.type && axis < 7; ++ axis)
+                if (move.mask & (1u << axis))
+                    set_axis(axis, move.values[axis]);
+            const char *c = move.type ? "" : sline.data() + 3;
             for (;;) {
                 // Skip whitespaces.
                 for (; *c == ' ' || *c == '\t'; ++ c);
@@ -557,22 +656,9 @@ std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(const std::
                     break;
 
                 //BBS: Parse the axis.
-                size_t axis = (*c >= 'X' && *c <= 'Z') ? (*c - 'X') :
-                              (*c == 'E') ? 3 : (*c == 'F') ? 4 :
-                              (*c == 'I') ? 5 : (*c == 'J') ? 6 : size_t(-1);
-                if (axis != size_t(-1)) {
+                if (const int axis = cooling_axis(*c); axis >= 0) {
                     ++ c;
-                    new_pos[axis] = float(atof_decimal_point(std::string_view(c, sline.data() + sline.size() - c)));
-                    if (axis == 4) {
-                        // Convert mm/min to mm/sec.
-                        new_pos[4] /= 60.f;
-                        if ((line.type & CoolingLine::TYPE_G92) == 0)
-                            // This is G0 or G1 line and it sets the feedrate. This mark is used for reducing the duplicate F calls.
-                            line.type |= CoolingLine::TYPE_HAS_F;
-                    } else if (axis == 5 || axis == 6) {
-                        // BBS: get position of arc center
-                        new_pos[axis] += current_pos[axis - 5];
-                    }
+                    set_axis(axis, float(atof_decimal_point(std::string_view(c, sline.data() + sline.size() - c))));
                 }
                 // Skip this word.
                 for (; *c != ' ' && *c != '\t' && *c != 0; ++ c);
@@ -661,7 +747,7 @@ std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(const std::
                     line.type = 0;
                 }
             }
-            current_pos = std::move(new_pos);
+            current_pos.swap(new_pos);
         } else if (boost::starts_with(sline, ";_EXTRUDE_END")) {
             line.type = CoolingLine::TYPE_EXTRUDE_END;
             active_speed_modifier = size_t(-1);
@@ -1128,7 +1214,7 @@ std::string CoolingBuffer::apply_layer_cooldown(
         if (additional_fan_speed_new != m_additional_fan_speed) {
             m_additional_fan_speed = additional_fan_speed_new;
             if (immediately_apply && m_config.auxiliary_fan.value)
-                new_gcode += GCodeWriter::set_additional_fan(m_additional_fan_speed);
+                new_gcode += GCodeWriter::set_additional_fan(m_additional_fan_speed, m_config.sync_auxiliary_fan_to_second_fan.value);
         }
     };
 
@@ -1211,7 +1297,7 @@ std::string CoolingBuffer::apply_layer_cooldown(
                 need_set_fan = true;
             }
             if (m_additional_fan_speed != -1 && m_config.auxiliary_fan.value)
-                new_gcode += GCodeWriter::set_additional_fan(m_additional_fan_speed);
+                new_gcode += GCodeWriter::set_additional_fan(m_additional_fan_speed, m_config.sync_auxiliary_fan_to_second_fan.value);
         }
         else if (line->type & CoolingLine::TYPE_BELT_BAND_START) {
             m_belt_band_active = true;

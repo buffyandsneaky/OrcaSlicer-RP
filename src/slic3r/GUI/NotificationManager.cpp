@@ -53,6 +53,7 @@
 #include <wx/time.h>
 
 #include "GUI_App.hpp"
+#include "FilamentMapPanel.hpp"
 #include "slic3r/Utils/PrintHost.hpp"
 #include "FilamentMapDialog.hpp"
 
@@ -60,6 +61,7 @@
 #define IMGUI_DEFINE_MATH_OPERATORS
 #endif
 #include <imgui/imgui_internal.h>
+#include "SupportNotificationLayout.hpp"
 
 static constexpr float GAP_WIDTH = 10.0f;
 static constexpr float SPACE_RIGHT_PANEL = 10.0f;
@@ -321,7 +323,8 @@ void NotificationManager::PopNotification::render(GLCanvas3D& canvas, float init
 	set_next_window_size(imgui);
 
 	// top y of window
-	m_top_y = initial_y + m_window_height;
+	m_top_y = support_notice_bottom(initial_y, m_window_height, m_window_width,
+	                                cnv_size.get_width() - right_gap, cnv_size.get_height()) + m_window_height;
 
 	// position of upper-right corner
 	ImVec2 win_pos(1.0f * (float)cnv_size.get_width() - right_gap, 1.0f * (float)cnv_size.get_height() - m_top_y);
@@ -415,7 +418,8 @@ void NotificationManager::PopNotification::bbl_render_block_notification(GLCanva
 	set_next_window_size(imgui);
 
 	// top y of window
-    m_top_y = initial_y + m_window_height;
+    m_top_y = support_notice_bottom(initial_y, m_window_height, m_window_width,
+                                    cnv_size.get_width() - right_gap, cnv_size.get_height()) + m_window_height;
 
     ImVec2 win_pos(1.0f * (float) cnv_size.get_width() - right_gap, 1.0f * (float) cnv_size.get_height() - m_top_y);
     imgui.set_next_window_pos(win_pos.x, win_pos.y, ImGuiCond_Always, 1.0f, 0.0f);
@@ -931,7 +935,9 @@ void NotificationManager::PopNotification::render_close_button(ImGuiWrapper& img
 	//invisible large button
 	ImGui::SetCursorPosX(win_size.x - m_line_height * 2.35f);
 	ImGui::SetCursorPosY(0);
-	if (imgui.button(" ", m_line_height * 2.125, win_size.y - ( m_minimize_b_visible ? 2 * m_line_height : 0)))
+	const bool close_clicked = imgui.button(" ", m_line_height * 2.125, win_size.y - ( m_minimize_b_visible ? 2 * m_line_height : 0));
+	imgui.record_named_item("Close");
+	if (close_clicked)
 	{
 		close();
 	}
@@ -2554,6 +2560,11 @@ void NotificationManager::push_preview_slow_render_notification(int fps, const s
 	push_notification_data(std::make_unique<NotificationManager::PreviewSlowRenderNotification>(data, m_id_provider, m_evt_handler, mode), 0);
 }
 
+void NotificationManager::push_lane_layout_advice_notification(const std::string& text)
+{
+	push_notification_data({ NotificationType::LaneLayoutAdvice, NotificationLevel::ImportantNotificationLevel, 0, text }, 0);
+}
+
 void NotificationManager::push_orca_sync_conflict_notification(const std::string& text,
 	int conflict_code,
 	std::function<bool(wxEvtHandler*)> pull_callback,
@@ -3277,6 +3288,18 @@ void NotificationManager::render_notifications(GLCanvas3D &canvas, float overlay
 	m_last_render = GLCanvas3D::timestamp_now();
 }
 
+float NotificationManager::visible_stack_height() const
+{
+    float height = 0.f;
+    for (const auto &notification : m_pop_notifications) {
+        const auto state = notification->get_state();
+        if (state != PopNotification::EState::Hidden && state != PopNotification::EState::Finished &&
+            state != PopNotification::EState::ClosePending)
+            height = std::max(height, notification->get_top());
+    }
+    return height;
+}
+
 bool NotificationManager::update_notifications(GLCanvas3D& canvas)
 {
 	// no update if not top window
@@ -3718,8 +3741,8 @@ void NotificationManager::bbl_show_filament_map_invalid_notification_before_slic
         return false;
     };
 
-    // Only Bambu printers can regroup; without the link the callback is unreachable.
-    const std::string regroup = wxGetApp().preset_bundle->is_bbl_vendor() ? _u8L("Click here to regroup") : "";
+    // Only printers that show the filament map dialog can regroup; without the link the callback is unreachable.
+    const std::string regroup = selected_printer_shows_filament_map() ? _u8L("Click here to regroup") : "";
     push_notification_data({ type,NotificationLevel::ErrorNotificationLevel,0,_u8L("Error:") + "\n" + text,regroup,callback }, 0);
 }
 
@@ -3743,8 +3766,8 @@ void NotificationManager::bbl_show_filament_map_invalid_notification_after_slice
         return false;
     };
 
-    // Only Bambu printers can regroup; without the link the callback is unreachable.
-    const std::string regroup = wxGetApp().preset_bundle->is_bbl_vendor() ? _u8L("Click here to regroup") : "";
+    // Only printers that show the filament map dialog can regroup; without the link the callback is unreachable.
+    const std::string regroup = selected_printer_shows_filament_map() ? _u8L("Click here to regroup") : "";
     push_notification_data({ type,NotificationLevel::ErrorNotificationLevel,0,_u8L("Error:") + "\n" + text,regroup,callback }, 0);
 }
 

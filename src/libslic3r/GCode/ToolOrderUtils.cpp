@@ -1,11 +1,13 @@
 #include "ToolOrderUtils.hpp"
 #include "libslic3r/MultiNozzleUtils.hpp"
+#include <numeric>
 #include <queue>
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <optional>
 #include <memory>
+#include <mutex>
 #include <limits>
 #include <functional>
 #include <boost/multiprecision/fwd.hpp>
@@ -18,6 +20,8 @@
 #include <unordered_map>
 #include <utility>
 #include <unordered_set>
+#include <tbb/parallel_for.h>
+#include <Eigen/Core>
 
 namespace Slic3r
 {
@@ -924,24 +928,31 @@ namespace Slic3r
 
         unsigned int iterations = (1 << all_extruders.size());
         unsigned int final_state = iterations - 1;
-        std::vector<std::vector<float>>cache(iterations, std::vector<float>(all_extruders.size(), std::numeric_limits<float>::max()));
-        std::vector<std::vector<int>>prev(iterations, std::vector<int>(all_extruders.size(), -1));
-        cache[1][0] = 0.;
-        for (unsigned int state = 0; state < iterations; ++state) {
-            if (state & 1) {
-                for (unsigned int target = 0; target < all_extruders.size(); ++target) {
-                    if (state >> target & 1) {
-                        for (unsigned int mid_point = 0; mid_point < all_extruders.size(); ++mid_point) {
-                            if (state >> mid_point & 1) {
-                                auto tmp = cache[state - (1 << target)][mid_point] + wipe_volumes[all_extruders[mid_point]][all_extruders[target]];
-                                if (cache[state][target] > tmp) {
-                                    cache[state][target] = tmp;
-                                    prev[state][target] = mid_point;
-                                }
-                            }
-                        }
-                    }
-                }
+        // One block of memory for all states, and the volumes by position, so that the loops below only read arrays. Every
+        // state holds the start filament, bit 0, so only the odd states have a row. A row is padded to whole blocks.
+        using Block = Eigen::Array<float, 4, 1>;
+        constexpr size_t block_size = 4;
+        const size_t n   = all_extruders.size();
+        const size_t row = (n + block_size - 1) / block_size * block_size;
+        std::vector<float> cache(iterations / 2 * row, std::numeric_limits<float>::max());
+        auto costs_of = [&cache, row](unsigned int state) { return cache.data() + (state >> 1) * row; };
+        std::vector<float> volume_to(n * row, 0.f); // [target * row + mid_point]
+        for (size_t target = 0; target < n; ++target)
+            for (size_t mid_point = 0; mid_point < n; ++mid_point)
+                volume_to[target * row + mid_point] = wipe_volumes[all_extruders[mid_point]][all_extruders[target]];
+        costs_of(1)[0] = 0.f; // only the start filament has been used
+        for (unsigned int state = 3; state < iterations; state += 2) {
+            float* costs = costs_of(state);
+            for (unsigned int target = 1; target < n; ++target) {
+                if (!(state >> target & 1))
+                    continue;
+                // A filament that the state before does not hold has the largest cost there, which no volume lowers.
+                const float* from_cost = costs_of(state - (1u << target));
+                const float* volume    = volume_to.data() + target * row;
+                Block        best      = Eigen::Map<const Block>(from_cost) + Eigen::Map<const Block>(volume);
+                for (size_t i = block_size; i < row; i += block_size)
+                    best = best.min(Eigen::Map<const Block>(from_cost + i) + Eigen::Map<const Block>(volume + i));
+                costs[target] = best.minCoeff();
             }
         }
 
@@ -949,8 +960,8 @@ namespace Slic3r
         float cost = std::numeric_limits<float>::max();
         int final_dst = 0;
         for (unsigned int dst = 0; dst < all_extruders.size(); ++dst) {
-            if (all_extruders[dst] != start_extruder_id && cost > cache[final_state][dst]) {
-                cost = cache[final_state][dst];
+            if (all_extruders[dst] != start_extruder_id && cost > costs_of(final_state)[dst]) {
+                cost = costs_of(final_state)[dst];
                 if (min_cost)
                     *min_cost = cost;
                 final_dst = dst;
@@ -962,8 +973,14 @@ namespace Slic3r
         int curr_point = final_dst;
         while (curr_point != -1) {
             path.emplace_back(all_extruders[curr_point]);
-            auto mid_point = prev[curr_state][curr_point];
+            const float reached = costs_of(curr_state)[curr_point];
             curr_state -= (1 << curr_point);
+            // The first filament that leads to the cost was the one before. The start has none.
+            int mid_point = -1;
+            if (curr_point != 0)
+                for (size_t i = 0; i < n && mid_point < 0; ++i)
+                    if ((curr_state >> i & 1) && costs_of(curr_state)[i] + volume_to[curr_point * row + i] == reached)
+                        mid_point = int(i);
             curr_point = mid_point;
         };
 
@@ -1018,6 +1035,20 @@ namespace Slic3r
     }
 
 
+    // The filaments of the first layer that a nozzle prints, which are those it could begin with while it holds none.
+    // Empty when there is no choice, because it is a single one or the sequence of the layer is set.
+    static std::vector<unsigned int> possible_first_filaments(const std::unordered_set<unsigned int>& filaments_of_nozzle,
+        const std::vector<std::vector<unsigned int>>& layer_filaments,
+        const std::map<size_t, std::vector<unsigned int>>& set_sequences)
+    {
+        for (size_t layer = 0; layer < layer_filaments.size(); ++layer) {
+            auto filaments = collect_filaments_in_groups<unsigned int>(filaments_of_nozzle, layer_filaments[layer]);
+            if (!filaments.empty())
+                return filaments.size() == 1 || set_sequences.count(layer) ? std::vector<unsigned int>() : filaments;
+        }
+        return {};
+    }
+
     // Single-nozzle flush-minimizing reorder over one filament set / one flush matrix, with an
     // optional seed filament. Extracted from the group loop so the multi-nozzle reorder can call it
     // per physical nozzle.
@@ -1025,35 +1056,13 @@ namespace Slic3r
     static int reorder_filaments_for_minimum_flush_volume_base(const std::vector<unsigned int>& filament_lists,
         const std::vector<std::vector<unsigned int>>& layer_filaments,
         const FlushMatrix& flush_matrix,
-        const std::function<bool(int, std::vector<int>&)> get_custom_seq,
-        std::vector<std::vector<unsigned int>>* filament_sequences,
+        const std::function<bool(int, std::vector<int>&)>& get_custom_seq,
+        LayerSequences* filament_sequences,
         std::optional<unsigned int> initial_filament_id = std::nullopt)
     {
-        constexpr int max_n_with_forcast = 5;
-        using uint128_t = boost::multiprecision::uint128_t;
-
-        if (filament_sequences) {
-            filament_sequences->clear();
-            filament_sequences->reserve(layer_filaments.size());
-        }
-        auto          filament_list_to_hash_key = [](const std::vector<unsigned int>& curr_layer_filaments, const std::vector<unsigned int>& next_layer_filaments,
-            const std::optional<unsigned int>& prev_filament, bool use_forcast) -> uint128_t {
-                uint128_t hash_key = 0;
-                // 31-0 bit define current layer extruder,63-32 bit define next layer extruder,95~64 define prev extruder
-                if (prev_filament) hash_key |= (uint128_t(1) << (64 + *prev_filament));
-
-                if (use_forcast) {
-                    for (auto item : next_layer_filaments) { hash_key |= (uint128_t(1) << (32 + item)); }
-                }
-
-                for (auto item : curr_layer_filaments) { hash_key |= (uint128_t(1) << item); }
-                return hash_key;
-            };
-
-        int cost = 0;
         std::map<size_t, std::vector<unsigned int>> custom_layer_sequence_map;
-        std::unordered_map<uint128_t, std::pair<float, std::vector<unsigned int>>> caches;
-        std::unordered_set<unsigned int> filament_sets(filament_lists.begin(), filament_lists.end());
+        // The order and cost of the filaments of a layer, after the filament used before them.
+        std::map<std::pair<std::optional<unsigned int>, std::vector<unsigned int>>, std::pair<float, std::vector<unsigned int>>> caches;
         std::optional<unsigned int>      curr_filament_id;
         // use the provided initial filament id as the starting state when it is valid
         if (initial_filament_id.has_value() && *initial_filament_id < flush_matrix.size()) {
@@ -1077,66 +1086,99 @@ namespace Slic3r
             }
         }
 
-        for (size_t layer = 0; layer < layer_filaments.size(); ++layer) {
-            const auto& curr_lf = layer_filaments[layer];
+        std::vector<unsigned int> filament_used;
+        std::pair<std::optional<unsigned int>, std::vector<unsigned int>> cache_key;
+        // The order of all layers after a loaded filament, or after none.
+        auto order_after = [&](std::optional<unsigned int> curr_filament_id, LayerSequences* sequences) {
+            if (sequences) {
+                sequences->filaments.clear();
+                sequences->layer_ends.clear();
+                sequences->layer_ends.reserve(layer_filaments.size());
+            }
+            int cost = 0;
+            for (size_t layer = 0; layer < layer_filaments.size(); ++layer) {
+                const auto& curr_lf = layer_filaments[layer];
 
-            if(auto iter = custom_layer_sequence_map.find(layer); iter != custom_layer_sequence_map.end()){
-                auto sequence_in_group = collect_filaments_in_groups<unsigned int>(std::unordered_set<unsigned int>(filament_lists.begin(),filament_lists.end()), iter->second);
+                if(auto iter = custom_layer_sequence_map.find(layer); iter != custom_layer_sequence_map.end()){
+                    auto sequence_in_group = collect_filaments_in_groups<unsigned int>(std::unordered_set<unsigned int>(filament_lists.begin(),filament_lists.end()), iter->second);
 
-                std::optional<unsigned int> prev = curr_filament_id;
-                for (auto& f: sequence_in_group){
-                    if(prev)
-                        cost += flush_matrix[*prev][f];
-                    prev = f;
+                    std::optional<unsigned int> prev = curr_filament_id;
+                    for (auto& f: sequence_in_group){
+                        if(prev)
+                            cost += flush_matrix[*prev][f];
+                        prev = f;
+                    }
+
+                    if(!sequence_in_group.empty()){
+                        curr_filament_id = sequence_in_group.back();
+                    }
+
+                    if(sequences) {
+                        sequences->filaments.insert(sequences->filaments.end(), sequence_in_group.begin(), sequence_in_group.end());
+                        sequences->end_layer();
+                    }
+
+                    continue;
                 }
 
-                if(!sequence_in_group.empty()){
-                    curr_filament_id = sequence_in_group.back();
+                filament_used.clear();
+                for (unsigned int filament : curr_lf)
+                    if (std::find(filament_lists.begin(), filament_lists.end(), filament) != filament_lists.end())
+                        filament_used.push_back(filament);
+                if (filament_used.empty()) {
+                    if (sequences)
+                        sequences->end_layer();
+                    continue;
                 }
 
-                if(filament_sequences)
-                    filament_sequences->emplace_back(sequence_in_group);
+                // Enable inter-layer forecast: when choosing filament ordering for current layer,
+                // also consider next layer's filament set to minimize inter-layer transition flush.
+                // solve_extruder_order_with_forcast() tries all permutations of curr+next layer
+                // and picks the ordering that minimizes total flush across both layers.
+                // This avoids expensive inter-layer transitions (e.g. ending layer with F2 when
+                // next layer starts with F3, costing flush[F2→F3], instead of ending with F3
+                // which gives flush[F3→F3]=0). Limited to ≤5 filaments due to O(N!×M!) complexity.
+                // The per-nozzle base reorder does not use the inter-layer forecast. This function drives
+                // BBL multi-extruder grouping cost and H2C ordering, so keeping it false avoids perturbing
+                // existing H2D/H2C output.
+                constexpr bool use_forcast = false;
+                // A layer with the same filaments in another sequence takes the order found for the first one.
+                cache_key.first  = curr_filament_id;
+                cache_key.second = filament_used;
+                if (!std::is_sorted(cache_key.second.begin(), cache_key.second.end()))
+                    std::sort(cache_key.second.begin(), cache_key.second.end());
+                auto known = caches.find(cache_key);
+                if (known == caches.end()) {
+                    float tmp_cost = 0;
+                    auto  sequence = get_extruders_order(flush_matrix, filament_used, {}, curr_filament_id, use_forcast, &tmp_cost);
+                    known          = caches.emplace(cache_key, std::make_pair(tmp_cost, std::move(sequence))).first;
+                }
+                const auto& [layer_cost, sequence] = known->second;
 
-                continue;
+                if (sequences) {
+                    sequences->filaments.insert(sequences->filaments.end(), sequence.begin(), sequence.end());
+                    sequences->end_layer();
+                }
+
+                if (!sequence.empty())
+                    curr_filament_id = sequence.back();
+
+                cost += layer_cost;
             }
+            return cost;
+        };
 
-            std::vector<unsigned int> filament_used = collect_filaments_in_groups<unsigned int>(filament_sets, curr_lf);
-            std::vector<unsigned int> next_lf;
-            if (layer + 1 < layer_filaments.size()) next_lf = layer_filaments[layer + 1];
-            std::vector<unsigned int> filament_used_next_layer = collect_filaments_in_groups<unsigned int>(filament_sets, next_lf);
-
-            // Enable inter-layer forecast: when choosing filament ordering for current layer,
-            // also consider next layer's filament set to minimize inter-layer transition flush.
-            // solve_extruder_order_with_forcast() tries all permutations of curr+next layer
-            // and picks the ordering that minimizes total flush across both layers.
-            // This avoids expensive inter-layer transitions (e.g. ending layer with F2 when
-            // next layer starts with F3, costing flush[F2→F3], instead of ending with F3
-            // which gives flush[F3→F3]=0). Limited to ≤5 filaments due to O(N!×M!) complexity.
-            // The per-nozzle base reorder does not use the inter-layer forecast. This function drives
-            // BBL multi-extruder grouping cost and H2C ordering, so keeping it false avoids perturbing
-            // existing H2D/H2C output.
-            bool                      use_forcast = false;
-            float                     tmp_cost = 0;
-            std::vector<unsigned int> sequence;
-            uint128_t                 hash_key = filament_list_to_hash_key(filament_used, filament_used_next_layer, curr_filament_id, use_forcast);
-            if (auto iter = caches.find(hash_key); iter != caches.end()) {
-                tmp_cost = iter->second.first;
-                sequence = iter->second.second;
+        int cost = order_after(curr_filament_id, filament_sequences);
+        if (curr_filament_id)
+            return cost;
+        // Nothing is loaded. The listed filament stays the first one, unless the whole print purges less after another.
+        LayerSequences sequences;
+        for (unsigned int first : possible_first_filaments(std::unordered_set<unsigned int>(filament_lists.begin(), filament_lists.end()), layer_filaments, custom_layer_sequence_map))
+            if (const int first_cost = order_after(first, filament_sequences ? &sequences : nullptr); first_cost < cost) {
+                cost = first_cost;
+                if (filament_sequences)
+                    std::swap(*filament_sequences, sequences);
             }
-            else {
-                sequence = get_extruders_order(flush_matrix, filament_used, filament_used_next_layer, curr_filament_id, use_forcast, &tmp_cost);
-                caches[hash_key] = { tmp_cost,sequence };
-            }
-
-            if (filament_sequences)
-                filament_sequences->emplace_back(sequence);
-
-            if (!sequence.empty())
-                curr_filament_id = sequence.back();
-
-            cost += tmp_cost;
-        }
-
         return cost;
     }
 
@@ -1151,17 +1193,24 @@ namespace Slic3r
         //only when layer filament num <= 5,we do forcast
         constexpr int max_n_with_forcast = 5;
         int cost = 0;
-        std::vector<std::unordered_set<unsigned int>>groups(2); //save the grouped filaments
-        std::vector<std::vector<std::vector<unsigned int>>> layer_sequences(2); //save the reordered filament sequence by group
+        // One group per extruder, at least two; a filament mapped past the groups is left out.
+        const size_t group_count = std::max<size_t>(flush_matrix.size(), 2);
+        std::vector<std::unordered_set<unsigned int>>groups(group_count); //save the grouped filaments
+        std::vector<std::vector<std::vector<unsigned int>>> layer_sequences(group_count); //save the reordered filament sequence by group
         std::map<size_t, std::vector<unsigned int>> custom_layer_sequence_map; // save the filament sequences of custom layer
 
         // group the filament
         for (int i = 0; i < filament_maps.size(); ++i) {
-            if (filament_maps[i] == 0)
-                groups[0].insert(filament_lists[i]);
-            if (filament_maps[i] == 1)
-                groups[1].insert(filament_lists[i]);
+            if (filament_maps[i] >= 0 && filament_maps[i] < (int)group_count)
+                groups[filament_maps[i]].insert(filament_lists[i]);
         }
+        // The group holding a filament; a filament in no group counts as the last group's.
+        auto group_of = [&groups](unsigned int filament) {
+            for (size_t idx = 0; idx + 1 < groups.size(); ++idx)
+                if (groups[idx].count(filament))
+                    return (int)idx;
+            return (int)groups.size() - 1;
+        };
 
         // store custom layer sequence
         for (size_t layer = 0; layer < layer_filaments.size(); ++layer) {
@@ -1204,10 +1253,13 @@ namespace Slic3r
 
 
         // get best layer sequence by group
-        for (size_t idx = 0; idx < groups.size(); ++idx) {
+        // A group only depends on its own filaments. The costs are added below in the order of the groups and layers,
+        // because the total is rounded to an integer after each of them.
+        std::vector<std::vector<float>> group_costs(groups.size());
+        tbb::parallel_for(size_t(0), groups.size(), [&](size_t idx) {
             // case with one group
             if (groups[idx].empty())
-                continue;
+                return;
             std::optional<unsigned int>current_extruder_id;
             // seed the group (nozzle) with the filament already loaded, if nozzle_status supplies one
             if (auto it = nozzle_status.find(static_cast<int>(idx)); it != nozzle_status.end() && it->second >= 0) {
@@ -1218,59 +1270,89 @@ namespace Slic3r
 
             std::unordered_map<uint128_t, std::pair<float, std::vector<unsigned int>>> caches;
 
-            for (size_t layer = 0; layer < layer_filaments.size(); ++layer) {
-                const auto& curr_lf = layer_filaments[layer];
+            // The order of all layers after a loaded filament, or after none.
+            struct GroupOrder
+            {
+                std::vector<std::vector<unsigned int>> sequences;
+                std::vector<float> costs;
+                double purge() const { return std::accumulate(costs.begin(), costs.end(), 0.); }
+            };
+            auto order_after = [&](std::optional<unsigned int> current_extruder_id) {
+                GroupOrder order;
+                for (size_t layer = 0; layer < layer_filaments.size(); ++layer) {
+                    const auto& curr_lf = layer_filaments[layer];
 
-                if (auto iter = custom_layer_sequence_map.find(layer); iter != custom_layer_sequence_map.end()) {
-                    auto sequence_in_group = collect_filaments_in_groups<unsigned int>(groups[idx], iter->second);
+                    if (auto iter = custom_layer_sequence_map.find(layer); iter != custom_layer_sequence_map.end()) {
+                        auto sequence_in_group = collect_filaments_in_groups<unsigned int>(groups[idx], iter->second);
 
-                    float tmp_cost = 0;
-                    std::optional<unsigned int>prev = current_extruder_id;
-                    for (auto& f : sequence_in_group) {
-                        if (prev) { tmp_cost += flush_matrix[idx][*prev][f]; }
-                        prev = f;
+                        float tmp_cost = 0;
+                        std::optional<unsigned int>prev = current_extruder_id;
+                        for (auto& f : sequence_in_group) {
+                            if (prev) { tmp_cost += flush_matrix[idx][*prev][f]; }
+                            prev = f;
+                        }
+                        order.costs.emplace_back(tmp_cost);
+
+                        if (!sequence_in_group.empty())
+                            current_extruder_id = sequence_in_group.back();
+                        //insert an empty array
+                        order.sequences.emplace_back(std::vector<unsigned int>());
+
+                        continue;
                     }
-                    cost += tmp_cost;
 
-                    if (!sequence_in_group.empty())
-                        current_extruder_id = sequence_in_group.back();
-                    //insert an empty array
-                    if (filament_sequences)
-                        layer_sequences[idx].emplace_back(std::vector<unsigned int>());
+                    std::vector<unsigned int>filament_used_in_group = collect_filaments_in_groups<unsigned int>(groups[idx], curr_lf);
 
-                    continue;
+                    std::vector<unsigned int>next_lf;
+                    if (layer + 1 < layer_filaments.size())
+                        next_lf = layer_filaments[layer + 1];
+                    std::vector<unsigned int>filament_used_in_group_next_layer = collect_filaments_in_groups<unsigned int>(groups[idx], next_lf);
+
+                    bool use_forcast = (filament_used_in_group.size() <= max_n_with_forcast && filament_used_in_group_next_layer.size() <= max_n_with_forcast);
+                    float tmp_cost = 0;
+                    std::vector<unsigned int>sequence;
+                    uint128_t hash_key = extruders_to_hash_key(filament_used_in_group, filament_used_in_group_next_layer, current_extruder_id, use_forcast);
+                    if (auto iter = caches.find(hash_key); iter != caches.end()) {
+                        tmp_cost = iter->second.first;
+                        sequence = iter->second.second;
+                    }
+                    else {
+                        sequence = get_extruders_order(flush_matrix[idx], filament_used_in_group, filament_used_in_group_next_layer, current_extruder_id, use_forcast, &tmp_cost);
+                        caches[hash_key] = { tmp_cost,sequence };
+                    }
+
+                    assert(sequence.size() == filament_used_in_group.size());
+
+                    order.sequences.emplace_back(sequence);
+
+                    if (!sequence.empty())
+                        current_extruder_id = sequence.back();
+                    order.costs.emplace_back(tmp_cost);
                 }
+                return order;
+            };
 
-                std::vector<unsigned int>filament_used_in_group = collect_filaments_in_groups<unsigned int>(groups[idx], curr_lf);
-
-                std::vector<unsigned int>next_lf;
-                if (layer + 1 < layer_filaments.size())
-                    next_lf = layer_filaments[layer + 1];
-                std::vector<unsigned int>filament_used_in_group_next_layer = collect_filaments_in_groups<unsigned int>(groups[idx], next_lf);
-
-                bool use_forcast = (filament_used_in_group.size() <= max_n_with_forcast && filament_used_in_group_next_layer.size() <= max_n_with_forcast);
-                float tmp_cost = 0;
-                std::vector<unsigned int>sequence;
-                uint128_t hash_key = extruders_to_hash_key(filament_used_in_group, filament_used_in_group_next_layer, current_extruder_id, use_forcast);
-                if (auto iter = caches.find(hash_key); iter != caches.end()) {
-                    tmp_cost = iter->second.first;
-                    sequence = iter->second.second;
+            GroupOrder best = order_after(current_extruder_id);
+            if (!current_extruder_id) {
+                // Nothing is loaded. The listed filament stays the first one, unless the whole print purges less after another.
+                for (unsigned int first : possible_first_filaments(groups[idx], layer_filaments, custom_layer_sequence_map)) {
+                    GroupOrder order = order_after(first);
+                    // The filament was not really loaded, so a change from it to the first printed one purges nothing.
+                    for (size_t layer = 0; layer < order.sequences.size(); ++layer)
+                        if (!order.sequences[layer].empty()) {
+                            order.costs[layer] -= flush_matrix[idx][first][order.sequences[layer].front()];
+                            break;
+                        }
+                    if (order.purge() < best.purge() - 0.01)
+                        best = std::move(order);
                 }
-                else {
-                    sequence = get_extruders_order(flush_matrix[idx], filament_used_in_group, filament_used_in_group_next_layer, current_extruder_id, use_forcast, &tmp_cost);
-                    caches[hash_key] = { tmp_cost,sequence };
-                }
-
-                assert(sequence.size() == filament_used_in_group.size());
-
-                if (filament_sequences)
-                    layer_sequences[idx].emplace_back(sequence);
-
-                if (!sequence.empty())
-                    current_extruder_id = sequence.back();
-                cost += tmp_cost;
             }
-        }
+            layer_sequences[idx] = std::move(best.sequences);
+            group_costs[idx] = std::move(best.costs);
+        });
+        for (const std::vector<float>& costs : group_costs)
+            for (float group_cost : costs)
+                cost += group_cost;
 
         // get the final layer sequences
         // if only have one group,we need to check whether layer sequence[idx] is valid
@@ -1284,8 +1366,9 @@ namespace Slic3r
                 const auto& first_layer_filaments = custom_layer_sequence_map.begin()->second;
                 assert(!first_layer_filaments.empty());
 
-                bool first_group = groups[0].count(first_layer_filaments.front()) ? 0 : 1;
-                last_group_id = (first_layer & 1) ? !first_group : first_group;
+                // With two groups the start alternates each layer, so step back to layer 0.
+                int first_group = group_of(first_layer_filaments.front());
+                last_group_id = (group_count == 2 && (first_layer & 1)) ? 1 - first_group : first_group;
             }
 
             for (size_t layer = 0; layer < layer_filaments.size(); ++layer) {
@@ -1293,26 +1376,19 @@ namespace Slic3r
                 if (custom_layer_sequence_map.find(layer) != custom_layer_sequence_map.end()) {
                     curr_layer_seq = custom_layer_sequence_map[layer];
                     if (!curr_layer_seq.empty()) {
-                        last_group_id = groups[0].count(curr_layer_seq.back()) ? 0 : 1;
+                        last_group_id = group_of(curr_layer_seq.back());
                     }
                     continue;
                 }
-                if (last_group_id == 1) {
-                    // try reuse the last group
-                    if (!layer_sequences[1].empty() && !layer_sequences[1][layer].empty())
-                        curr_layer_seq.insert(curr_layer_seq.end(), layer_sequences[1][layer].begin(), layer_sequences[1][layer].end());
-                    if (!layer_sequences[0].empty() && !layer_sequences[0][layer].empty()) {
-                        curr_layer_seq.insert(curr_layer_seq.end(), layer_sequences[0][layer].begin(), layer_sequences[0][layer].end());
-                        last_group_id = 0; // update last group id
-                    }
-                }
-                else if(last_group_id == 0) {
-                    if (!layer_sequences[0].empty() && !layer_sequences[0][layer].empty()) {
-                        curr_layer_seq.insert(curr_layer_seq.end(), layer_sequences[0][layer].begin(), layer_sequences[0][layer].end());
-                    }
-                    if (!layer_sequences[1].empty() && !layer_sequences[1][layer].empty()) {
-                        curr_layer_seq.insert(curr_layer_seq.end(), layer_sequences[1][layer].begin(), layer_sequences[1][layer].end());
-                        last_group_id = 1; // update last group id
+                // Reuse the group the last layer ended on, then the others in order.
+                std::vector<int> group_order{last_group_id};
+                for (int idx = 0; idx < (int)group_count; ++idx)
+                    if (idx != last_group_id)
+                        group_order.emplace_back(idx);
+                for (int idx : group_order) {
+                    if (!layer_sequences[idx].empty() && !layer_sequences[idx][layer].empty()) {
+                        curr_layer_seq.insert(curr_layer_seq.end(), layer_sequences[idx][layer].begin(), layer_sequences[idx][layer].end());
+                        last_group_id = idx;
                     }
                 }
             }
@@ -1321,13 +1397,30 @@ namespace Slic3r
         return cost;
     }
 
+    std::shared_ptr<const NozzleOrder> NozzleOrderCache::find(const Key& key) const
+    {
+        const std::lock_guard<std::mutex> lock(m_mutex);
+        const auto it = m_orders.find(key);
+        return it == m_orders.end() ? nullptr : it->second;
+    }
+
+    void NozzleOrderCache::store(const Key& key, const std::shared_ptr<const NozzleOrder>& order)
+    {
+        // Some tens of megabytes. Orders which do not fit are computed again.
+        constexpr size_t max_stored_layers = 1000000;
+        const std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_stored_layers + order->sequences.size() <= max_stored_layers && m_orders.emplace(key, order).second)
+            m_stored_layers += order->sequences.size();
+    }
+
     int reorder_filaments_for_multi_nozzle_extruder(const std::vector<unsigned int>& filament_lists,
         const MultiNozzleUtils::LayeredNozzleGroupResult& nozzle_group_result,
         const std::vector<std::vector<unsigned int>>& layer_filaments,
         const std::vector<FlushMatrix>& flush_matrix,
-        const std::function<bool(int, std::vector<int>&)> get_custom_seq,
-        std::vector<std::vector<unsigned int>>* filament_sequences,
-        const MultiNozzleUtils::NozzleStatusRecorder& initial_status)
+        const std::function<bool(int, std::vector<int>&)>& get_custom_seq,
+        LayerSequences* layer_sequences,
+        const MultiNozzleUtils::NozzleStatusRecorder& initial_status,
+        NozzleOrderCache* order_cache)
     {
         std::map<int,std::set<unsigned int>> nozzle_filament_groups;
         std::map<int,std::set<int>> extruder_to_nozzle;
@@ -1359,14 +1452,13 @@ namespace Slic3r
         }
 
 
-        std::map<int, std::vector<std::vector<unsigned int>>> nozzle_filament_sequences;
-        bool store_sequence = filament_sequences != nullptr;
+        bool store_sequence = layer_sequences != nullptr;
 
         int cost = 0;
-        for(auto& group : nozzle_filament_groups){
-            int nozzle_id = group.first;
-            auto& filament_in_nozzle = group.second;
-
+        // Every nozzle orders its own filaments, whatever the other nozzles do.
+        std::vector<NozzleOrderCache::Key> order_keys;
+        std::vector<int> nozzle_of_order;
+        for (const auto& [nozzle_id, filament_in_nozzle] : nozzle_filament_groups) {
             int extruder_id = 0;
             for(auto& [ext, nozzle_set] : extruder_to_nozzle){
                 if(nozzle_set.count(nozzle_id)){
@@ -1375,20 +1467,35 @@ namespace Slic3r
                 }
             }
 
-            if(filament_in_nozzle.empty())
-                continue;
+            const int initial_fil = initial_status.get_filament_in_nozzle(nozzle_id);
+            const bool valid_initial_fil = initial_fil >= 0 && initial_fil < static_cast<int>(flush_matrix[extruder_id].size());
+            order_keys.push_back({ extruder_id, valid_initial_fil ? initial_fil : -1, { filament_in_nozzle.begin(), filament_in_nozzle.end() } });
+            nozzle_of_order.push_back(nozzle_id);
+        }
 
-            std::vector<unsigned int> filament_vec_in_nozzle(filament_in_nozzle.begin(), filament_in_nozzle.end());
+        std::vector<std::shared_ptr<const NozzleOrder>> nozzle_orders(order_keys.size());
+        std::vector<size_t> unknown_orders;
+        for (size_t i = 0; i < order_keys.size(); ++i) {
+            if (order_cache && store_sequence)
+                nozzle_orders[i] = order_cache->find(order_keys[i]);
+            if (!nozzle_orders[i])
+                unknown_orders.push_back(i);
+        }
+        tbb::parallel_for(size_t(0), unknown_orders.size(), [&](size_t i) {
+            const NozzleOrderCache::Key& key = order_keys[unknown_orders[i]];
+            const std::optional<unsigned int> initial_fil_id = key.loaded_filament < 0 ? std::nullopt : std::optional<unsigned int>(key.loaded_filament);
+            auto order = std::make_shared<NozzleOrder>();
+            order->cost = reorder_filaments_for_minimum_flush_volume_base(key.filaments, layer_filaments, flush_matrix[key.extruder_id], get_custom_seq,
+                                                                          store_sequence ? &order->sequences : nullptr, initial_fil_id);
+            if (order_cache && store_sequence)
+                order_cache->store(key, order);
+            nozzle_orders[unknown_orders[i]] = std::move(order);
+        });
 
-            int initial_fil = initial_status.get_filament_in_nozzle(nozzle_id);
-            std::optional<unsigned int> initial_fil_id = (initial_fil >= 0 && initial_fil < flush_matrix[extruder_id].size())? std::optional<unsigned int>(initial_fil) : std::nullopt;
-
-            std::vector<std::vector<unsigned int>> filament_seq;
-            cost += reorder_filaments_for_minimum_flush_volume_base(filament_vec_in_nozzle, layer_filaments, flush_matrix[extruder_id], get_custom_seq,
-                                                                    store_sequence ? &filament_seq : nullptr, initial_fil_id);
-            if(store_sequence)
-                nozzle_filament_sequences.emplace(nozzle_id, std::move(filament_seq));
-
+        std::map<int, const LayerSequences*> nozzle_filament_sequences;
+        for (size_t i = 0; i < nozzle_orders.size(); ++i) {
+            cost += nozzle_orders[i]->cost;
+            nozzle_filament_sequences.emplace(nozzle_of_order[i], &nozzle_orders[i]->sequences);
         }
 
         if(!store_sequence)
@@ -1403,8 +1510,10 @@ namespace Slic3r
             );
         }
 
-        filament_sequences->clear();
-        filament_sequences->resize(layer_filaments.size());
+        std::vector<unsigned int>& out_seq = layer_sequences->filaments;
+        out_seq.clear();
+        layer_sequences->layer_ends.clear();
+        layer_sequences->layer_ends.reserve(layer_filaments.size());
 
         // No filament in filament_lists resolved to a nozzle in nozzle_group_result
         // (e.g. a degenerate input where a layer references a filament index outside the range's
@@ -1412,8 +1521,10 @@ namespace Slic3r
         // valid per-layer sequence, and skip the cross-nozzle reorder. Guards the unchecked
         // max_element(extruders) below, which would dereference end() on an empty range.
         if (extruders.empty()) {
-            for (size_t layer = 0; layer < layer_filaments.size(); ++layer)
-                (*filament_sequences)[layer] = layer_filaments[layer];
+            for (const std::vector<unsigned int>& layer : layer_filaments) {
+                out_seq.insert(out_seq.end(), layer.begin(), layer.end());
+                layer_sequences->end_layer();
+            }
             return cost;
         }
 
@@ -1431,8 +1542,13 @@ namespace Slic3r
             return std::find(nozzles_per_extruder.at(nozzle->extruder_id).begin(), nozzles_per_extruder.at(nozzle->extruder_id).end(), nozzle->group_id) - nozzles_per_extruder.at(nozzle->extruder_id).begin();
             };
 
-        int initial_extruder = initial_status.get_current_extruder_id();
-        int last_extruder_idx = (initial_extruder >= 0 && initial_extruder < extruders.size())? initial_extruder : 0;
+        // The position of an extruder id in extruders, 0 when it has none.
+        auto get_idx_in_extruders = [&extruders](int extruder_id) -> int {
+            auto it = std::find(extruders.begin(), extruders.end(), extruder_id);
+            return it == extruders.end() ? 0 : static_cast<int>(std::distance(extruders.begin(), it));
+            };
+
+        int last_extruder_idx = get_idx_in_extruders(initial_status.get_current_extruder_id());
         // set size to max extruder_id in case extruder_id is not continuous
         std::vector<int> last_nozzle_idx(*std::max_element(extruders.begin(),extruders.end()) + 1,0);
         for (int ext_id = 0; ext_id < static_cast<int>(last_nozzle_idx.size()); ext_id++) {
@@ -1443,14 +1559,21 @@ namespace Slic3r
                 last_nozzle_idx[ext_id] = static_cast<int>(std::distance(ext_nozzles.begin(), it));
         }
 
-        for (size_t layer = 0; layer < layer_filaments.size(); ++layer) {
-            auto& out_seq = (*filament_sequences)[layer];
+        // The sequences of each extruder's nozzles, in the order of nozzles_per_extruder.
+        std::vector<std::vector<const LayerSequences*>> sequences_per_extruder(extruders.size());
+        for (size_t i = 0; i < extruders.size(); ++i)
+            for (int nozzle_id : nozzles_per_extruder[extruders[i]])
+                sequences_per_extruder[i].push_back(nozzle_filament_sequences.at(nozzle_id));
 
-            if (custom_layer_sequence_map.find(layer) != custom_layer_sequence_map.end()) {
-                out_seq = custom_layer_sequence_map[layer];
-                if (!out_seq.empty()) {
-                    last_extruder_idx = get_extruder_for_filament(out_seq.back());
-                    for (auto filament : out_seq) {
+        std::vector<int> curr_last_nozzle_idx;
+        for (size_t layer = 0; layer < layer_filaments.size(); ++layer) {
+            if (auto custom_layer = custom_layer_sequence_map.find(layer); custom_layer != custom_layer_sequence_map.end()) {
+                const std::vector<unsigned int>& custom_seq = custom_layer->second;
+                out_seq.insert(out_seq.end(), custom_seq.begin(), custom_seq.end());
+                layer_sequences->end_layer();
+                if (!custom_seq.empty()) {
+                    last_extruder_idx = get_idx_in_extruders(get_extruder_for_filament(custom_seq.back()));
+                    for (auto filament : custom_seq) {
                         int cur_ext_id = get_extruder_for_filament(filament);
                         last_nozzle_idx[cur_ext_id] = get_nozzle_idx_for_filament(filament);
                     }
@@ -1458,35 +1581,76 @@ namespace Slic3r
                 continue;
             }
 
-            if (last_extruder_idx == -1)
-                last_extruder_idx = 0;
-
             int curr_last_extruder_idx = last_extruder_idx;
-            auto curr_last_nozzle_idx = last_nozzle_idx;
+            curr_last_nozzle_idx = last_nozzle_idx;
             for (int i = 0; i < extruders.size(); ++i) {
-                int extruder_id = extruders[(last_extruder_idx + i) % extruders.size()];
-                auto& base_nozzles = nozzles_per_extruder[extruder_id];
+                int extruder_idx = last_extruder_idx + i;
+                if (extruder_idx >= static_cast<int>(extruders.size()))
+                    extruder_idx -= static_cast<int>(extruders.size());
+                int extruder_id = extruders[extruder_idx];
+                const auto& base_nozzles = sequences_per_extruder[extruder_idx];
 
                 bool has_seq = false;
                 if (last_nozzle_idx[extruder_id] == -1)
                     last_nozzle_idx[extruder_id] = 0;
 
+                // Keep the first hotend and each hotend's internal filament order. Of the
+                // remaining blocks, finish on one this tool can reuse on the next layer.
+                // A forced layer already has a fixed order and cannot reuse this choice.
+                const bool can_reuse = base_nozzles.size() > 2 && layer + 1 < layer_filaments.size() &&
+                                       custom_layer_sequence_map.count(layer + 1) == 0;
+                int    reusable_idx = -1;
+                size_t block_begin = 0, block_end = 0;
                 for (int j = 0; j < base_nozzles.size(); ++j) {
-                    int nozzle_idx = (last_nozzle_idx[extruder_id] + j) % base_nozzles.size();
-                    int nozzle_id = base_nozzles[nozzle_idx];
-                    const auto& frag = nozzle_filament_sequences[nozzle_id][layer];
-                    if (frag.empty())
+                    int nozzle_idx = last_nozzle_idx[extruder_id] + j;
+                    if (nozzle_idx >= static_cast<int>(base_nozzles.size()))
+                        nozzle_idx -= static_cast<int>(base_nozzles.size());
+                    const LayerSequences& layers     = *base_nozzles[nozzle_idx];
+                    const unsigned int*   frag_begin = layers.begin(layer);
+                    const unsigned int*   frag_end   = layers.end(layer);
+                    if (frag_begin == frag_end)
                         continue;
+                    if (can_reuse && has_seq && layers.begin(layer + 1) != layers.end(layer + 1)) {
+                        reusable_idx = nozzle_idx;
+                        block_begin  = out_seq.size();
+                        block_end    = block_begin + (frag_end - frag_begin);
+                    }
                     has_seq = true;
                     curr_last_nozzle_idx[extruder_id] = nozzle_idx;
-                    out_seq.insert(out_seq.end(), frag.begin(), frag.end());
+                    out_seq.insert(out_seq.end(), frag_begin, frag_end);
+                }
+
+                if (reusable_idx >= 0 && block_end < out_seq.size()) {
+                    std::rotate(out_seq.begin() + block_begin, out_seq.begin() + block_end, out_seq.end());
+                    curr_last_nozzle_idx[extruder_id] = reusable_idx;
                 }
 
                 if (has_seq)
-                    curr_last_extruder_idx = extruder_id;
+                    curr_last_extruder_idx = extruder_idx;
             }
             last_extruder_idx = curr_last_extruder_idx;
             last_nozzle_idx = curr_last_nozzle_idx;
+            layer_sequences->end_layer();
+        }
+        return cost;
+    }
+
+    int reorder_filaments_for_multi_nozzle_extruder(const std::vector<unsigned int>& filament_lists,
+        const MultiNozzleUtils::LayeredNozzleGroupResult& nozzle_group_result,
+        const std::vector<std::vector<unsigned int>>& layer_filaments,
+        const std::vector<FlushMatrix>& flush_matrix,
+        const std::function<bool(int, std::vector<int>&)> get_custom_seq,
+        std::vector<std::vector<unsigned int>>* filament_sequences,
+        const MultiNozzleUtils::NozzleStatusRecorder& initial_status)
+    {
+        LayerSequences layer_sequences;
+        const int cost = reorder_filaments_for_multi_nozzle_extruder(filament_lists, nozzle_group_result, layer_filaments, flush_matrix, get_custom_seq,
+                                                                     filament_sequences ? &layer_sequences : nullptr, initial_status);
+        if (filament_sequences) {
+            filament_sequences->clear();
+            filament_sequences->reserve(layer_sequences.size());
+            for (size_t layer = 0; layer < layer_sequences.size(); ++layer)
+                filament_sequences->emplace_back(layer_sequences.begin(layer), layer_sequences.end(layer));
         }
         return cost;
     }

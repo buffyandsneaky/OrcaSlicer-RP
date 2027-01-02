@@ -9,6 +9,8 @@
 #include <boost/multiprecision/fwd.hpp>
 #include <boost/multiprecision/integer.hpp>
 #include <cassert>
+#include <tbb/parallel_sort.h>
+#include <tbb/task_arena.h>
 #include <utility>
 #include <cstddef>
 #include <cstdint>
@@ -20,7 +22,12 @@ namespace Slic3r { namespace Geometry {
 // This implementation is based on Andrew's monotone chain 2D convex hull algorithm
 Polygon convex_hull(Points pts)
 {
-    std::sort(pts.begin(), pts.end(), [](const Point& a, const Point& b) { return a.x() < b.x() || (a.x() == b.x() && a.y() < b.y()); });
+    // Equal points are identical, so the order after sorting is unique and the parallel sort gives the same hull.
+    const auto lower = [](const Point& a, const Point& b) { return a.x() < b.x() || (a.x() == b.x() && a.y() < b.y()); };
+    if (pts.size() < 100000)
+        std::sort(pts.begin(), pts.end(), lower);
+    else
+        tbb::this_task_arena::isolate([&pts, &lower] { tbb::parallel_sort(pts.begin(), pts.end(), lower); });
     pts.erase(std::unique(pts.begin(), pts.end(), [](const Point& a, const Point& b) { return a.x() == b.x() && a.y() == b.y(); }), pts.end());
 
     Polygon hull;

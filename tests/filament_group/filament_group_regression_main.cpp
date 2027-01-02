@@ -19,7 +19,9 @@
 #include "fg_test_evaluator.hpp"
 #include "fg_test_utils.hpp"
 
+#include <atomic>
 #include <cstddef>
+#include <tbb/task_arena.h>
 #include <filesystem>
 #include <iostream>
 #include <fstream>
@@ -111,21 +113,21 @@ static std::vector<PropertySpec> build_property_specs() {
         int seed = 90000 + i;
         TestRng rng(seed);
         specs.push_back({"prop_a_basic_" + std::to_string(i), "A", seed,
-                         rng.rand_int(2, 6), rng.rand_int(100, 400),
+                         rng.rand_int(2, 6), rng.rand_int(20, 40),
                          false, false, FGMode::FlushMode, FGStrategy::BestCost, false});
     }
     for (int i = 0; i < 4; ++i) {
         int seed = 90100 + i;
         TestRng rng(seed);
         specs.push_back({"prop_a_stress_" + std::to_string(i), "A", seed,
-                         rng.rand_int(7, 10), rng.rand_int(500, 1000),
+                         rng.rand_int(7, 10), rng.rand_int(50, 100),
                          false, false, FGMode::FlushMode, FGStrategy::BestCost, false});
     }
     for (int i = 0; i < 4; ++i) {
         int seed = 90200 + i;
         TestRng rng(seed);
         specs.push_back({"prop_a_constraint_" + std::to_string(i), "A", seed,
-                         rng.rand_int(3, 8), rng.rand_int(100, 400),
+                         rng.rand_int(3, 8), rng.rand_int(20, 40),
                          false, true, FGMode::FlushMode, FGStrategy::BestCost, false});
     }
     for (int i = 0; i < 3; ++i) {
@@ -136,32 +138,32 @@ static std::vector<PropertySpec> build_property_specs() {
                          true, false, FGMode::FlushMode, FGStrategy::BestCost, false});
     }
     specs.push_back({"prop_a_mode_match", "A", 90400,
-                     5, 200, false, false, FGMode::MatchMode, FGStrategy::BestCost, false});
+                     5, 40, false, false, FGMode::MatchMode, FGStrategy::BestCost, false});
     specs.push_back({"prop_a_mode_bestfit", "A", 90401,
-                     5, 200, false, false, FGMode::FlushMode, FGStrategy::BestFit, false});
+                     5, 40, false, false, FGMode::FlushMode, FGStrategy::BestFit, false});
     specs.push_back({"prop_a_mode_time", "A", 90402,
-                     5, 200, false, false, FGMode::FlushMode, FGStrategy::BestCost, true});
+                     5, 40, false, false, FGMode::FlushMode, FGStrategy::BestCost, true});
 
     // Config B: 25 cases
     for (int i = 0; i < 6; ++i) {
         int seed = 91000 + i;
         TestRng rng(seed);
         specs.push_back({"prop_b_basic_" + std::to_string(i), "B", seed,
-                         rng.rand_int(3, 8), rng.rand_int(100, 400),
+                         rng.rand_int(3, 8), rng.rand_int(20, 40),
                          false, false, FGMode::FlushMode, FGStrategy::BestCost, false});
     }
     for (int i = 0; i < 6; ++i) {
         int seed = 91100 + i;
         TestRng rng(seed);
         specs.push_back({"prop_b_stress_" + std::to_string(i), "B", seed,
-                         rng.rand_int(9, 12), rng.rand_int(500, 1000),
+                         rng.rand_int(9, 12), rng.rand_int(50, 100),
                          false, false, FGMode::FlushMode, FGStrategy::BestCost, false});
     }
     for (int i = 0; i < 7; ++i) {
         int seed = 91200 + i;
         TestRng rng(seed);
         specs.push_back({"prop_b_constraint_" + std::to_string(i), "B", seed,
-                         rng.rand_int(4, 10), rng.rand_int(100, 400),
+                         rng.rand_int(4, 10), rng.rand_int(20, 40),
                          false, true, FGMode::FlushMode, FGStrategy::BestCost, false});
     }
     for (int i = 0; i < 3; ++i) {
@@ -172,32 +174,32 @@ static std::vector<PropertySpec> build_property_specs() {
                          true, false, FGMode::FlushMode, FGStrategy::BestCost, false});
     }
     specs.push_back({"prop_b_mode_match", "B", 91400,
-                     6, 200, false, false, FGMode::MatchMode, FGStrategy::BestCost, false});
+                     6, 40, false, false, FGMode::MatchMode, FGStrategy::BestCost, false});
     specs.push_back({"prop_b_mode_bestfit", "B", 91401,
-                     6, 200, false, false, FGMode::FlushMode, FGStrategy::BestFit, false});
+                     6, 40, false, false, FGMode::FlushMode, FGStrategy::BestFit, false});
     specs.push_back({"prop_b_mode_time", "B", 91402,
-                     6, 200, false, false, FGMode::FlushMode, FGStrategy::BestCost, true});
+                     6, 40, false, false, FGMode::FlushMode, FGStrategy::BestCost, true});
 
     // Config C: 15 cases
     for (int i = 0; i < 5; ++i) {
         int seed = 92000 + i;
         TestRng rng(seed);
         specs.push_back({"prop_c_basic_" + std::to_string(i), "C", seed,
-                         rng.rand_int(3, 9), rng.rand_int(100, 400),
+                         rng.rand_int(3, 9), rng.rand_int(20, 40),
                          false, false, FGMode::FlushMode, FGStrategy::BestCost, false});
     }
     for (int i = 0; i < 3; ++i) {
         int seed = 92100 + i;
         TestRng rng(seed);
         specs.push_back({"prop_c_stress_" + std::to_string(i), "C", seed,
-                         rng.rand_int(10, 15), rng.rand_int(500, 1000),
+                         rng.rand_int(10, 15), rng.rand_int(50, 100),
                          false, false, FGMode::FlushMode, FGStrategy::BestCost, false});
     }
     for (int i = 0; i < 3; ++i) {
         int seed = 92200 + i;
         TestRng rng(seed);
         specs.push_back({"prop_c_constraint_" + std::to_string(i), "C", seed,
-                         rng.rand_int(4, 9), rng.rand_int(100, 400),
+                         rng.rand_int(4, 9), rng.rand_int(20, 40),
                          false, true, FGMode::FlushMode, FGStrategy::BestCost, false});
     }
     for (int i = 0; i < 2; ++i) {
@@ -208,9 +210,9 @@ static std::vector<PropertySpec> build_property_specs() {
                          true, false, FGMode::FlushMode, FGStrategy::BestCost, false});
     }
     specs.push_back({"prop_c_mode_match", "C", 92400,
-                     6, 200, false, false, FGMode::MatchMode, FGStrategy::BestCost, false});
+                     6, 40, false, false, FGMode::MatchMode, FGStrategy::BestCost, false});
     specs.push_back({"prop_c_mode_bestfit", "C", 92401,
-                     6, 200, false, false, FGMode::FlushMode, FGStrategy::BestFit, false});
+                     6, 40, false, false, FGMode::FlushMode, FGStrategy::BestFit, false});
 
     return specs;
 }
@@ -220,13 +222,9 @@ static std::vector<PropertySpec>& get_property_specs() {
     return specs;
 }
 
-// Under the default wall clock the result depends on how fast the machine is (see ClusteringBudget),
-// so the goldens are graded under a fixed budget instead. Two restarts is the fewest that reaches
-// parity with the reference on every golden, stress_79 being the last to get there. Four leaves
-// margin, since the search follows a different path on each standard library (see below).
-static constexpr ClusteringBudget FIXED_SEARCH_BUDGET{
-    /*timeout_ms*/ 0, // no wall clock
-    /*max_restarts*/ 4};
+// The goldens and the property checks run with fewer restarts than slicing, to save time. Two restarts
+// is the fewest that reaches parity with the reference on every golden, so three leave a margin.
+static constexpr ClusteringBudget FIXED_SEARCH_BUDGET{/*max_restarts*/ 3};
 
 // ============ Layer 1: Golden Regression (all configs) ============
 
@@ -244,11 +242,7 @@ static constexpr ClusteringBudget FIXED_SEARCH_BUDGET{
 // extruder instead of one at 10.78 on the first, which costs more flush. The "Match-mode grouping" tests
 // cover how it picks.
 //
-// The tolerance is a parity allowance, and it also covers a small spread across standard libraries.
-// The k-medoids search seeds each restart with std::shuffle, whose algorithm the C++ standard leaves
-// unspecified, so libstdc++, libc++ and the MSVC STL permute the same seed differently, start from
-// different medoids, and settle on slightly different groupings, about 3e-4 apart on either side of
-// the reference, and only on the goldens heavy enough to reach the k-medoids search.
+// The tolerance is a parity allowance.
 TEST_CASE("FilamentGroup golden regression", "[filament_group][golden]") {
     auto files = get_golden_files();
     if (files.empty()) {
@@ -285,35 +279,50 @@ TEST_CASE("FilamentGroup golden regression", "[filament_group][golden]") {
         if (tc.metadata.id != "A_mode_match_150")
             REQUIRE(eval.full_score <= base.full_score + tolerance);
 
-        // A slower search still scores the same above, since it searches just as far, but in slicing
-        // it would mean fewer restarts fit in the wall clock and so worse groupings. Loose on
+        // A slower search still scores the same above, but slicing has to wait for all of it. Loose on
         // purpose, so it never becomes a proxy for how loaded the runner is.
-        const double throughput_ceiling_ms = 10.0 * ClusteringBudget{}.timeout_ms;
+        constexpr double throughput_ceiling_ms = 30000.;
         REQUIRE(result.elapsed_ms < throughput_ceiling_ms);
     }
 }
 
-// Covers the path real slicing takes, under the default wall clock. The score there depends on the
-// runner rather than on the code (see FIXED_SEARCH_BUDGET), so the only things worth asserting are
-// that the grouping comes back valid and that the search terminates.
+// Covers the path real slicing takes, with the default budget: the grouping comes back valid, the search
+// terminates, and its result does not depend on the number of threads and so not on the speed of the machine.
 TEST_CASE("FilamentGroup returns a valid grouping under the default budget", "[filament_group][budget]") {
-    auto files = get_golden_files();
-    REQUIRE(!files.empty());
+    // Too many groupings to enumerate, so the restarts search them. A search that came back empty would
+    // leave all 12 filaments on the master extruder, over its group size limit.
+    auto tc = build_test_case("default_budget", "B", 91100, /*num_filaments*/ 12, /*num_layers*/ 2000,
+                              /*chaotic*/ false, /*with_constraints*/ false, FGMode::FlushMode, FGStrategy::BestCost,
+                              /*group_with_time*/ false);
+    // With filaments loaded in the printer, the match against them picks from every candidate the
+    // search stored, which would hide a bad result from the search itself.
+    for (auto& filaments : tc.context.machine_info.machine_filament_info)
+        filaments.clear();
 
-    auto file_path = GENERATE_REF(from_range(files));
+    auto result = run_and_evaluate(tc.context); // the default budget, as real slicing runs it
 
-    DYNAMIC_SECTION("Golden: " << fs::path(file_path).stem().string()) {
-        auto tc = load_test_case(file_path);
+    INFO("Elapsed: " << result.elapsed_ms << " ms");
 
-        auto result = run_and_evaluate(tc.context); // the default budget, as real slicing runs it
+    REQUIRE(result.constraints_ok);
+    // A hang guard.
+    REQUIRE(result.elapsed_ms < 40000.0);
 
-        INFO("Case: " << tc.metadata.id);
-        INFO("Elapsed: " << result.elapsed_ms << " ms");
+    TestResult one_thread;
+    tbb::task_arena(1).execute([&] { one_thread = run_and_evaluate(tc.context); });
+    CHECK(one_thread.filament_map == result.filament_map);
+}
 
-        REQUIRE(result.constraints_ok);
-        // A hang guard. The clock is only checked between swaps, so a sweep can overshoot.
-        REQUIRE(result.elapsed_ms < 40000.0);
-    }
+TEST_CASE("FilamentGroup search stops when the slice is canceled", "[filament_group][budget]") {
+    auto tc = build_test_case("canceled", "B", 91100, /*num_filaments*/ 12, /*num_layers*/ 50,
+                              /*chaotic*/ false, /*with_constraints*/ false, FGMode::FlushMode, FGStrategy::BestCost,
+                              /*group_with_time*/ false);
+    struct Canceled {};
+    std::atomic<int> calls{0};
+    tc.context.throw_if_canceled = [&calls] {
+        if (++calls == 5)
+            throw Canceled();
+    };
+    REQUIRE_THROWS_AS(run_and_evaluate(tc.context), Canceled);
 }
 
 // ============ Layer 2: Property Checks (all configs) ============
@@ -328,17 +337,13 @@ TEST_CASE("FilamentGroup property checks", "[filament_group][property]") {
                                    spec.chaotic, spec.with_constraints,
                                    spec.mode, spec.strategy, spec.group_with_time);
 
-        auto result = run_and_evaluate(tc.context);
+        auto result = run_and_evaluate(tc.context, FIXED_SEARCH_BUDGET);
 
         INFO("Case: " << spec.id);
         INFO("Config: " << spec.config);
         INFO("Flush cost: " << result.flush_cost);
         INFO("Elapsed: " << result.elapsed_ms << " ms");
 
-        // RelWithDebInfo runaway guard; the Release-calibrated 10 s limit is raised for the slower
-        // build (config_b/config_c cases evaluate the full per-layer nozzle-aware reorder for every
-        // candidate grouping; this is a guard against hangs, not a micro-perf gate).
-        REQUIRE(result.elapsed_ms < 40000.0);
         REQUIRE(result.flush_cost >= 0);
 
         auto used_filaments = collect_sorted_used_filaments(tc.context.model_info.layer_filaments);

@@ -1,3 +1,5 @@
+#include "libslic3r/VirtualPrinter.hpp"
+#include "ExitGate.hpp"
 #include "Http.hpp"
 #include "libslic3r_version.h"
 
@@ -14,6 +16,7 @@
 #include <stdlib.h>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <ios>
 #include "libslic3r/Exception.hpp"
 #include <iterator>
@@ -132,6 +135,22 @@ struct form_file
     {}
 };
 
+// Held while a request runs its callbacks, which are skipped once the program exits. A request on the caller's own thread
+// needs no pass, because its caller waits for it.
+class CallbackPass
+{
+public:
+	explicit CallbackPass(bool background)
+	{
+		if (background)
+			m_pass.emplace(ExitGate::program());
+	}
+	bool allowed() const { return !m_pass || *m_pass; }
+
+private:
+	std::optional<ExitGate::Pass> m_pass;
+};
+
 struct Http::priv
 {
 	enum {
@@ -160,6 +179,7 @@ struct Http::priv
 	std::atomic_bool cancel;
     std::unique_ptr<form_file> putFile;
 
+	bool background = false; // runs in its own detached thread
 	std::thread io_thread;
 	Http::CompleteFn completefn;
 	Http::ErrorFn errorfn;
@@ -288,7 +308,8 @@ int Http::priv::xfercb(void *userp, curl_off_t dltotal, curl_off_t dlnow, curl_o
 	auto self = static_cast<priv*>(userp);
 	bool cb_cancel = false;
 
-	if (self->progressfn) {
+	const CallbackPass pass(self->background && self->progressfn);
+	if (self->progressfn && pass.allowed()) {
 		double speed = 0.;
         curl_easy_getinfo(self->curl, CURLINFO_SPEED_UPLOAD, &speed);
 		Progress progress(dltotal, dlnow, ultotal, ulnow, self->buffer, speed);
@@ -334,7 +355,8 @@ size_t Http::priv::headers_cb(char *buffer, size_t size, size_t nitems, void *us
 {
 	auto self = static_cast<priv*>(userp);
 
-	if (self->headerfn) {
+	const CallbackPass pass(self->background && self->headerfn);
+	if (self->headerfn && pass.allowed()) {
         self->headers.append(buffer, nitems * size);
 		self->headerfn(self->headers);
 	}
@@ -462,6 +484,10 @@ std::string Http::priv::body_size_error()
 
 void Http::priv::http_perform()
 {
+    if (virtual_printer()) {
+        if (errorfn) errorfn({}, "Virtual H2C is offline", 0);
+        return;
+    }
 	::curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
 	::curl_easy_setopt(curl, CURLOPT_POSTREDIR, CURL_REDIR_POST_ALL);
 	::curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writecb);
@@ -514,6 +540,9 @@ void Http::priv::http_perform()
 
     putFile.reset();
 
+	const CallbackPass pass(background);
+	if (!pass.allowed())
+		return;
 	if (res != CURLE_OK) {
 		if (res == CURLE_ABORTED_BY_CALLBACK) {
 			if (cancel.load()) {
@@ -812,6 +841,7 @@ Http::Ptr Http::perform()
 	auto self = std::make_shared<Http>(std::move(*this));
 
 	if (self->p) {
+		self->p->background = true;
 		auto io_thread = std::thread([self](){
 				self->p->http_perform();
 			});

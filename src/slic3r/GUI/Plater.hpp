@@ -83,6 +83,7 @@ class Model;
 class ModelObject;
 class ModelInstance;
 class Print;
+class PrintBase;
 class SLAPrint;
 //BBS: add partplatelist and SlicingStatusEvent
 class PartPlateList;
@@ -182,6 +183,8 @@ class Sidebar : public wxPanel
     SyncAmsInfoDialog*                      m_sync_dlg{nullptr};
 
     void update_sync_ams_btn_enable(wxUpdateUIEvent &e);
+    // Fills the printer setting "Toolhead each lane feeds" from what the printer reported with its lanes.
+    void update_lane_feeds_from_printer();
 
 public:
     enum DockingState
@@ -246,6 +249,8 @@ public:
     // BBS
     void on_bed_type_change(BedType bed_type);
     void load_ams_list(MachineObject* obj);
+    // Shows, beside each synced filament, the level its slot on the selected printer reports now.
+    void update_filament_levels();
     std::map<int, DynamicPrintConfig> build_filament_ams_list(MachineObject* obj);
     // Synchronize Filament List from AMS: the printer's slots read again, the sync dialog where it asks, and the sync
     // with its choice (Ops::apply_ams_sync()). Returns why it did not sync, after the warning it showed the person, or
@@ -1038,6 +1043,8 @@ public:
     void set_bed_position(Vec2d& pos);
     //BBS: is the background process slicing currently
     bool is_background_process_slicing() const;
+    // Ends the slicing of this print and waits for it. To be called before the print is deleted.
+    void stop_slicing(const PrintBase *print);
     // Slicing in any form: the background process running, Slice All in progress, or an update or
     // an automatic reslice after a change scheduled to start one.
     bool is_slicing_any() const;

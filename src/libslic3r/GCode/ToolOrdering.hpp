@@ -266,6 +266,9 @@ private:
     WipingExtrusions m_wiping_extrusions;
 };
 
+// Throws if filament_maps (0-based) puts one of the filaments on an extruder that its filament_printable bars.
+bool check_filament_printable_after_group(const std::vector<unsigned int> &used_filaments, const std::vector<int> &filament_maps, const PrintConfig *print_config);
+
 class ToolOrdering
 {
 public:
@@ -295,6 +298,7 @@ public:
         m_stats_by_single_extruder.clear();
         m_stats_by_multi_extruder_best.clear();
         m_stats_by_multi_extruder_curr.clear();
+        m_filament_sequence_on_toolheads = nullptr;
     }
 
     // Only valid for non-sequential print:
@@ -327,6 +331,13 @@ public:
     std::vector<LayerTools>& layer_tools() { return m_layer_tools; }
     bool 				has_wipe_tower() const { return ! m_layer_tools.empty() && m_first_printing_extruder != (unsigned int)-1 && m_layer_tools.front().has_wipe_tower; }
 
+    // For a printer that flushes per toolhead: the 0-based filaments in the order they would be
+    // printed if filament f fed the 1-based toolhead toolhead_of_filament[f]. Empty otherwise.
+    std::vector<unsigned int> filament_sequence_on_toolheads(const std::vector<int> &toolhead_of_filament) const
+    {
+        return m_filament_sequence_on_toolheads ? m_filament_sequence_on_toolheads(toolhead_of_filament) : std::vector<unsigned int>();
+    }
+
     int                 get_most_used_extruder() const { return most_used_extruder; }
 
     // Logical (extruder, nozzle) grouping of the used filaments, built during reorder.
@@ -348,8 +359,9 @@ public:
     // Nozzle-centric grouping. Returns a nozzle-aware LayeredNozzleGroupResult instead of a plain
     // extruder-level std::vector<int>. Callers derive the 0/1-based extruder map via
     // result.get_extruder_map(). unprintable_volumes / nozzle_status default empty for the static
-    // path; the per-layer engine supplies non-empty values.
-    static MultiNozzleUtils::LayeredNozzleGroupResult get_recommended_filament_maps(const std::vector<std::vector<unsigned int>>& layer_filaments, const Print* print,const FilamentMapMode mode, const std::vector<std::set<int>>& physical_unprintables, const std::vector<std::set<int>>& geometric_unprintables, const std::map<int, std::set<NozzleVolumeType>>& unprintable_volumes = {}, const std::unordered_map<int, int>& nozzle_status = {});
+    // path; the per-layer engine supplies non-empty values. set_sequence gives the sequence of the layers
+    // where it is set when they are printed.
+    static MultiNozzleUtils::LayeredNozzleGroupResult get_recommended_filament_maps(const std::vector<std::vector<unsigned int>>& layer_filaments, const Print* print,const FilamentMapMode mode, const std::vector<std::set<int>>& physical_unprintables, const std::vector<std::set<int>>& geometric_unprintables, const std::map<int, std::set<NozzleVolumeType>>& unprintable_volumes = {}, const std::unordered_map<int, int>& nozzle_status = {}, const std::function<bool(int, std::vector<int>&)>& set_sequence = {});
 
     // Wrap stitched per-layer filament->nozzle maps from a sequential (by-object) selector regroup
     // into one print-wide result. nozzle_map_per_layer / layer_filaments / layer_sequences are the
@@ -386,7 +398,9 @@ private:
     bool                insert_wipe_tower_extruder();
     void                mark_skirt_layers(const PrintConfig &config, coordf_t max_layer_height);
     void 				collect_extruder_statistics(bool prime_multi_material);
-    void                reorder_extruders_for_minimum_flush_volume(bool reorder_first_layer);
+    // loaded_filament is the one the printer holds before the first layer, whose order then belongs to the search. With
+    // (unsigned int)-1 the order of the first layer is already decided.
+    void                reorder_extruders_for_minimum_flush_volume(unsigned int loaded_filament);
     void                resolve_mixed_filaments(const PrintConfig &config);
     void                enforce_mixed_component_order();
 
@@ -395,6 +409,7 @@ private:
     std::vector<unsigned int> generate_first_layer_tool_order(const PrintObject& object);
 
     std::vector<LayerTools>    m_layer_tools;
+    std::function<std::vector<unsigned int>(const std::vector<int> &)> m_filament_sequence_on_toolheads;
     // First printing extruder, including the multi-material priming sequence.
     unsigned int               m_first_printing_extruder = (unsigned int)-1;
     // Final printing extruder.

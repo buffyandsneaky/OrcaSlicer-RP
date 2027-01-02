@@ -17,6 +17,7 @@
 #define IMGUI_DEFINE_MATH_OPERATORS
 #endif
 #include <imgui/imgui_internal.h>
+#include "SupportNotificationLayout.hpp"
 
 namespace Slic3r { namespace GUI {
 
@@ -245,7 +246,8 @@ void NotificationManager::SlicingProgressNotification::render(GLCanvas3D& canvas
 
 	float right_gap = right_margin + (move_from_overlay ? overlay_width + m_line_height * 5 : 0);
 	m_window_height = progress_panel_height + m_dailytips_panel->get_size().y + progress_child_window_padding.y + dailytips_child_window_padding.y + bottom_padding.y;
-	m_top_y = initial_y + m_window_height;
+	m_top_y = support_notice_bottom(initial_y, m_window_height, m_window_width,
+	                                cnv_size.get_width() - right_gap, cnv_size.get_height()) + m_window_height;
 	m_window_pos = ImVec2((float)cnv_size.get_width() - right_gap - m_window_width, (float)cnv_size.get_height() - m_top_y);
 	imgui.set_next_window_pos(m_window_pos.x, m_window_pos.y, ImGuiCond_Always, 0.0f, 0.0f);
 	ImGui::SetNextWindowSizeConstraints(ImVec2(m_window_width, m_window_height), ImVec2(m_window_width, m_window_height));

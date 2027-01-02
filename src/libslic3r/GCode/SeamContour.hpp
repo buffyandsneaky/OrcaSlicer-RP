@@ -5,10 +5,18 @@
 #include <cstddef>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <tuple>
 #include <vector>
 
 namespace Slic3r::SeamContour {
+
+// Bounds of consecutive edges of a contour, so that a search can pass over the edges that are too far away.
+struct EdgeBlock {
+    static constexpr size_t size = 32;
+    Vec2d min;
+    Vec2d max;
+};
 
 // Geometry is immutable during string construction; finalized state is deliberately absent.
 struct Contour {
@@ -19,6 +27,7 @@ struct Contour {
     double nozzle = 0.4;
     Vec2d min = Vec2d::Zero();
     Vec2d max = Vec2d::Zero();
+    std::vector<EdgeBlock> blocks; // Filled by the Resolver, like min and max.
 };
 using Layers = std::vector<std::vector<Contour>>;
 
@@ -45,12 +54,13 @@ public:
     explicit Resolver(Layers layers, Options options = {}, std::function<void()> throw_if_canceled = {});
     Result resolve(size_t layer, size_t contour, size_t vertex, int direction, double radius = -1.0) const;
 private:
-    // Alternative string starts reuse the same geometric queries in both directions.
+    // Alternative string starts reuse the same geometric queries in both directions, from several threads.
     using Key = std::tuple<size_t, size_t, size_t, int, double>;
     Layers m_layers;
     std::vector<AABBTreeIndirect::Tree2d> m_indices;
     Options m_options;
     mutable std::map<Key, Result> m_cache;
+    mutable std::mutex m_cache_mutex;
     std::vector<size_t> query(size_t layer, const Vec2d &point, double reach) const;
     bool in_material(size_t layer, const Vec2d &point) const;
     bool near_boundary(size_t layer, const Vec2d &point, double noise) const;

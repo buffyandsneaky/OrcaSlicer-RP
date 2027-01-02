@@ -15,6 +15,9 @@
 #include <boost/filesystem/operations.hpp>
 #include <boost/filesystem/path.hpp>
 #include <boost/log/trivial.hpp>
+#ifdef _MSC_VER
+#include <boost/regex.hpp>
+#endif
 #include <boost/system/error_code.hpp>
 
 #include <wx/bookctrl.h>
@@ -869,7 +872,18 @@ AutoAnswerRule make_rule(const std::string& pattern, const std::string& button, 
     rule.path      = path;
     rule.overwrite = overwrite;
     try {
+#ifdef _MSC_VER
+        // MSVC 14.44 treats ^ and $ as line anchors even without multiline.
+        // A body line must never trigger a rule anchored to the dialog title.
+        // Retain the ECMAScript syntax check before compiling with explicit flags.
+        static_cast<void>(std::regex(pattern, std::regex::ECMAScript | std::regex::icase));
+        rule.compiled = boost::regex(pattern, boost::regex::ECMAScript | boost::regex::icase |
+                                             boost::regex::no_mod_m | boost::regex::no_mod_s);
+    } catch (const boost::regex_error& e) {
+        throw ToolFailure("Invalid pattern \"" + pattern + "\": " + e.what());
+#else
         rule.compiled = std::regex(pattern, std::regex::ECMAScript | std::regex::icase);
+#endif
     } catch (const std::regex_error& e) {
         throw ToolFailure("Invalid pattern \"" + pattern + "\": " + e.what());
     }
@@ -884,8 +898,13 @@ AutoAnswerRule make_rule(const std::string& pattern, const std::string& button, 
 
 bool rule_matches(const AutoAnswerRule& rule, const std::string& title, const std::string& message, const std::string& text)
 {
-    return std::regex_search(title + "\n" + message, rule.compiled) || std::regex_search(title + "\n" + text, rule.compiled) ||
-           (text.empty() && std::regex_search(title, rule.compiled));
+#ifdef _MSC_VER
+    using boost::regex_search;
+#else
+    using std::regex_search;
+#endif
+    return regex_search(title + "\n" + message, rule.compiled) || regex_search(title + "\n" + text, rule.compiled) ||
+           (text.empty() && regex_search(title, rule.compiled));
 }
 
 int native_dialog_button(wxDialog* dialog, const std::string& button)

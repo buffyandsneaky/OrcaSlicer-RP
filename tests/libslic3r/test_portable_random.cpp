@@ -1,6 +1,6 @@
 // The portable draws must give the same numbers on every platform. The pinned values below were made on Linux;
 // a platform that gives others no longer slices like the rest. Where a test is built against MSVC's library,
-// it also checks that the draws equal what that library gives, so Windows output does not change. A double between
+// it also checks against the library's uniform draws. A double between
 // two bounds is checked by its pinned value only: MSVC computes it in one expression, which arm64 compilers fuse.
 
 #include <catch2/catch_message.hpp>
@@ -16,7 +16,11 @@
 #include <iterator>
 #include <numeric>
 #include <random>
+#include <utility>
 #include <vector>
+#ifdef _MSC_VER
+#include <yvals_core.h>
+#endif
 
 using namespace Slic3r;
 
@@ -120,7 +124,7 @@ TEST_CASE("A random index equals the standard library's where it uses the same a
 #endif
 }
 
-TEST_CASE("A shuffle, a sample and a random number equal MSVC's library", "[PortableRandom]")
+TEST_CASE("A shuffle, a sample and a random number match MSVC's uniform draws", "[PortableRandom]")
 {
 #if defined(_MSVC_STL_VERSION)
     const size_t size = GENERATE(0, 1, 2, 9, 1000);
@@ -130,16 +134,41 @@ TEST_CASE("A shuffle, a sample and a random number equal MSVC's library", "[Port
     std::iota(reference.begin(), reference.end(), 0);
     std::mt19937    engine32(11), reference32(11);
     std::mt19937_64 engine64(11), reference64(11);
-    portable::shuffle(values.begin(), values.end(), engine32);
+#if _MSVC_STL_UPDATE == 202503L
+    // VS 2022 17.14 still uses the old modulo adapter for shuffle/sample, including
+    // zero draws for a one-element sample. Its uniform_int_distribution already
+    // uses the multiply-high adapter. Use those independent library draws for
+    // the same forward shuffle and selection, including the final draw at size 1.
+    auto reference_shuffle = [&reference](auto &engine) {
+        for (int i = 1; i < int(reference.size()); ++i)
+            std::swap(reference[i], reference[std::uniform_int_distribution<int>(0, i)(engine)]);
+    };
+    reference_shuffle(reference32);
+#else
     std::shuffle(reference.begin(), reference.end(), reference32);
+#endif
+    portable::shuffle(values.begin(), values.end(), engine32);
     CHECK(values == reference);
+    CHECK(engine32 == reference32);
     portable::shuffle(values.begin(), values.end(), engine64);
+#if _MSVC_STL_UPDATE == 202503L
+    reference_shuffle(reference64);
+#else
     std::shuffle(reference.begin(), reference.end(), reference64);
+#endif
     CHECK(values == reference);
+    CHECK(engine64 == reference64);
     std::vector<int> picked, reference_picked;
     portable::sample(values.begin(), values.end(), std::back_inserter(picked), 3, engine32);
+#if _MSVC_STL_UPDATE == 202503L
+    for (int i = 0; i < int(size); ++i)
+        if (std::uniform_int_distribution<int>(i, int(size) - 1)(reference32) - i < 3 - int(reference_picked.size()))
+            reference_picked.push_back(reference[i]);
+#else
     std::sample(reference.begin(), reference.end(), std::back_inserter(reference_picked), 3, reference32);
+#endif
     CHECK(picked == reference_picked);
+    CHECK(engine32 == reference32);
     for (int i = 0; i < 200; ++i) {
         CHECK(portable::random_between(engine64, -2147483647 - 1, 2147483647) == std::uniform_int_distribution<int>(-2147483647 - 1, 2147483647)(reference64));
         CHECK(portable::random_between(engine32, -2147483647 - 1, 2147483647) == std::uniform_int_distribution<int>(-2147483647 - 1, 2147483647)(reference32));

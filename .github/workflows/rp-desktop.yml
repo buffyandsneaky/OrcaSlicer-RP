@@ -1,0 +1,68 @@
+name: RP desktop packages
+on:
+  push:
+    branches: ['rp/build-*']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 345
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: 3
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+      APPIMAGE_EXTRACT_AND_RUN: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Linux build environment
+        if: runner.os == 'Linux'
+        run: |
+          sudo ./build_linux.sh -ur
+          sudo chown -R "$USER" "$GITHUB_WORKSPACE"
+      - name: macOS build environment
+        if: runner.os == 'macOS'
+        run: |
+          brew install automake texinfo libtool pkgconf yasm nasm ninja
+          python3 -m venv "$RUNNER_TEMP/tools"
+          "$RUNNER_TEMP/tools/bin/pip" install cmake==3.31.6
+          echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
+      - name: Build Linux AppImage
+        if: runner.os == 'Linux'
+        run: |
+          ./build_linux.sh -drlL
+          ./build_linux.sh -isrlLP
+          mkdir -p dist
+          image=$(find build -maxdepth 1 -name 'OrcaSlicer_Linux_V*.AppImage' -print -quit)
+          test -s "$image"
+          cp "$image" dist/OrcaSlicer-RP-b6b31a52-Linux-x86_64.AppImage
+          chmod +x dist/*.AppImage
+          file dist/*.AppImage
+          sha256sum dist/*.AppImage
+      - name: Build macOS Apple silicon application
+        if: runner.os == 'macOS'
+        run: |
+          ./build_release_macos.sh -dx -j 3 -a arm64 -t 10.15
+          ./build_release_macos.sh -sx -j 3 -a arm64 -t 10.15
+          bundle="build/arm64/OrcaSlicer/OrcaSlicer.app"
+          test -s "$bundle/Contents/Info.plist"
+          plutil -lint "$bundle/Contents/Info.plist"
+          file "$bundle"/Contents/MacOS/*
+          codesign --force --deep --sign - "$bundle"
+          codesign --verify --deep --strict "$bundle"
+          mkdir -p dist
+          ditto -c -k --keepParent "$bundle" dist/OrcaSlicer-RP-b6b31a52-macOS-arm64.zip
+          shasum -a 256 dist/*.zip
+      - name: Retain packages for validation
+        uses: actions/upload-artifact@v4
+        with:
+          name: OrcaSlicer-RP-b6b31a52-${{ runner.os }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0

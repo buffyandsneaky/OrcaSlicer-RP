@@ -1,4 +1,5 @@
 #include "FilamentMapDialog.hpp"
+#include "SupportGrouping.hpp"
 #include "PartPlate.hpp"
 #include "Widgets/Button.hpp"
 #include "Widgets/DialogButtons.hpp"
@@ -127,18 +128,12 @@ private:
 
 bool try_pop_up_before_slice(bool is_slice_all, Plater* plater_ref, PartPlate* partplate_ref, bool force_pop_up)
 {
-    auto full_config = wxGetApp().preset_bundle->full_config();
-    const auto nozzle_diameters = full_config.option<ConfigOptionFloats>("nozzle_diameter");
-    if (nozzle_diameters->size() <= 1)
+    // The dialog only applies where the map assigns each filament a tool, and it has zones for two tools. Toolchangers
+    // whose map does not assign tools skip it, so slicing proceeds without interruption.
+    if (!selected_printer_shows_filament_map())
         return true;
 
-    // The filament-grouping dialog is specifically designed for BBL dual-nozzle printers
-    // (e.g. H2D) where filaments must be assigned to a left or right nozzle.
-    // For toolchangers (≥3 tools) and all non-BBL printers the dialog is irrelevant and
-    // confusing; skip it entirely so slicing proceeds without interruption. (#12390)
-    PresetBundle* preset = wxGetApp().preset_bundle;
-    if (!preset || !preset->is_bbl_vendor() || nozzle_diameters->size() != 2)
-        return true;
+    auto full_config = wxGetApp().preset_bundle->full_config();
 
     bool sync_plate = true;
 
@@ -157,7 +152,7 @@ bool try_pop_up_before_slice(bool is_slice_all, Plater* plater_ref, PartPlate* p
     if (is_slice_all) {
         // A mixed slot prints with the nozzles of its component filaments.
         for (size_t i = 0; i < filament_colors.size(); ++i)
-            if (!preset->is_mixed_filament(i))
+            if (!wxGetApp().preset_bundle->is_mixed_filament(i))
                 filament_lists.push_back(int(i) + 1);
     }
     else {
@@ -211,6 +206,14 @@ bool try_pop_up_before_slice(bool is_slice_all, Plater* plater_ref, PartPlate* p
         // check whether able to slice, if not, return false
         if (!get_left_extruder_unprintable_text().empty() || !get_right_extruder_unprintable_text().empty()){
             return false;
+        }
+        // Save and reslice writes the project before this modal runs. If
+        // Custom changes the routing, keep the saved project in sync too.
+        if (!is_slice_all && (new_mode != applied_mode || (new_mode == fmmManual &&
+            (new_maps != applied_maps || new_volume_maps != applied_volume_maps)))) {
+            plater_ref->set_plater_dirty(true);
+            if (!SupportEngineering::save_grouping_change(*partplate_ref))
+                return false;
         }
         return true;
     }
@@ -284,7 +287,7 @@ FilamentMapDialog::FilamentMapDialog(wxWindow                       *parent,
         mode == fmmAutoForMatch && !auto_match_available ? fmmAutoForFlush :
         mode;
 
-    m_manual_map_panel                = new FilamentMapManualPanel(this, m_filament_color, m_filament_type, filaments, filament_map, filament_volume_map);
+    m_manual_map_panel                = new FilamentMapManualPanel(this, m_filament_color, m_filament_type, SupportEngineering::grouping_slots(filaments), filament_map, filament_volume_map);
     // A manual grouping can point filaments at a nozzle volume the extruder does not physically
     // carry; the panel's validation timer reports that here so OK is gated on a printable map.
     m_manual_map_panel->Bind(wxEVT_INVALID_MANUAL_MAP, [this](wxCommandEvent &event) {

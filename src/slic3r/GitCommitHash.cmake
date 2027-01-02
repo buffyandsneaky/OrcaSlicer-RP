@@ -35,11 +35,23 @@ if (NOT HASH)
     set(HASH "0000000") # uninitialized
 endif ()
 
+set(FULL_HASH "${HASH}")
+if (GIT_FOUND AND EXISTS "${SOURCE_DIR}/.git")
+    execute_process(COMMAND ${GIT_EXECUTABLE} rev-parse "${HASH}^{commit}"
+        WORKING_DIRECTORY ${SOURCE_DIR} RESULT_VARIABLE REV_STATUS OUTPUT_VARIABLE FULL_REV OUTPUT_STRIP_TRAILING_WHITESPACE)
+    if (REV_STATUS EQUAL 0)
+        set(FULL_HASH "${FULL_REV}")
+    endif ()
+elseif (DEFINED ENV{git_commit_hash})
+    set(FULL_HASH "$ENV{git_commit_hash}")
+endif ()
+
 message(STATUS "Build commit: ${HASH}${SUFFIX}")
 
 string(CONCAT CONTENT
     "#pragma once\n"
     "#define GIT_COMMIT_HASH \"${HASH}\"\n"
+    "#define GIT_COMMIT_FULL \"${FULL_HASH}\"\n"
     "#define GIT_COMMIT_SUFFIX \"${SUFFIX}\"\n")
 
 set(OLD "")

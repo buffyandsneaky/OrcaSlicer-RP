@@ -40,6 +40,70 @@ public:
             its.vertices, its.indices);
     }
 
+    void visit_frustum(const std::array<Vec4d, 6> &planes, const std::function<void(size_t)> &visit) const
+    {
+        AABBTreeIndirect::traverse(m_tree, [&](const auto &node) {
+            for (const Vec4d &plane : planes) {
+                // The support corner maximizes distance to the clipping plane.
+                const Vec3d corner = (plane.head<3>().array() >= 0).select(
+                    node.bbox.max().template cast<double>(), node.bbox.min().template cast<double>());
+                const double tolerance = 8. * std::numeric_limits<float>::epsilon() *
+                    (plane.head<3>().cwiseAbs().dot(corner.cwiseAbs()) + std::abs(plane.w()) + 1.);
+                if (plane.head<3>().dot(corner) + plane.w() < -tolerance)
+                    return false;
+            }
+            return true;
+        }, [&](const auto &leaf) { visit(leaf.idx); return true; });
+    }
+
+    int paint_surface(const indexed_triangle_set &mesh, const Vec3d &origin, const Vec3d &direction, double &closest,
+                      const std::function<bool(size_t, const Vec3d &)> &eligible) const
+    {
+        // Project perpendicular to the ray using its dominant axis. Adjacent
+        // triangles then evaluate their shared 2D edge with opposite signs.
+        Eigen::Index z;
+        direction.cwiseAbs().maxCoeff(&z);
+        if (direction[z] == 0.)
+            return -1;
+        const int x = (int(z) + 1) % 3, y = (x + 1) % 3;
+        const double sx = direction[x] / direction[z], sy = direction[y] / direction[z];
+        auto project = [&](const Vec3f &vertex) -> Vec3d {
+            const Vec3d p = vertex.cast<double>() - origin;
+            return Vec3d(p[x] - sx * p[z], p[y] - sy * p[z], p[z] / direction[z]);
+        };
+        auto edge = [](const Vec3d &a, const Vec3d &b) { return a.x() * b.y() - a.y() * b.x(); };
+        const Vec3d inv = direction.cwiseInverse();
+        int face = -1;
+        AABBTreeIndirect::traverse(m_tree, [&](const auto &node) {
+            double near_t = 0., far_t = closest;
+            for (int axis = 0; axis != 3; ++axis) {
+                const double lo = node.bbox.min()[axis] - origin[axis], hi = node.bbox.max()[axis] - origin[axis];
+                if (direction[axis] == 0.) {
+                    if (lo > 0. || hi < 0.) return false;
+                } else {
+                    const double a = lo * inv[axis], b = hi * inv[axis];
+                    near_t = std::max(near_t, std::min(a, b));
+                    far_t = std::min(far_t, std::max(a, b));
+                }
+            }
+            return near_t <= far_t + 16. * std::numeric_limits<double>::epsilon() * std::max(1., std::abs(far_t));
+        }, [&](const auto &node) {
+            const auto &f = mesh.indices[node.idx];
+            const Vec3d a = project(mesh.vertices[f[0]]), b = project(mesh.vertices[f[1]]), c = project(mesh.vertices[f[2]]);
+            const double u = edge(b, c), v = edge(c, a), w = edge(a, b);
+            if ((std::min({u, v, w}) < 0. && std::max({u, v, w}) > 0.) || u + v + w == 0.)
+                return true;
+            const double t = (u * a.z() + v * b.z() + w * c.z()) / (u + v + w);
+            if (t > 0. && (t < closest || (t == closest && face >= 0 && int(node.idx) < face)) &&
+                eligible(node.idx, origin + t * direction)) {
+                closest = t;
+                face = int(node.idx);
+            }
+            return true;
+        });
+        return face;
+    }
+
     void intersect_ray(const indexed_triangle_set &its,
                        const Vec3d &               s,
                        const Vec3d &               dir,
@@ -74,6 +138,26 @@ public:
         return dist;
     }
 };
+
+void AABBMesh::visit_frustum(const std::array<Vec4d, 6> &planes, const std::function<void(size_t)> &visit) const
+{
+    m_aabb->visit_frustum(planes, visit);
+}
+
+AABBMesh::hit_result AABBMesh::query_paint_surface(const Vec3d &origin, const Vec3d &direction, double max_t,
+    const std::function<bool(size_t, const Vec3d &)> &eligible) const
+{
+    hit_result hit(*this);
+    const int face = m_aabb->paint_surface(*m_tm, origin, direction, max_t, eligible);
+    if (face >= 0) {
+        hit.m_source = origin;
+        hit.m_dir = direction;
+        hit.m_t = max_t;
+        hit.m_face_id = face;
+        hit.m_normal = normal_by_face_id(face);
+    }
+    return hit;
+}
 
 template<class M> void AABBMesh::init(const M &mesh, bool calculate_epsilon)
 {
@@ -187,7 +271,7 @@ AABBMesh::query_ray_hit(const Vec3d &s, const Vec3d &dir) const
 }
 
 std::vector<AABBMesh::hit_result>
-AABBMesh::query_ray_hits(const Vec3d &s, const Vec3d &dir) const
+AABBMesh::query_ray_hits(const Vec3d &s, const Vec3d &dir, bool keep_coincident) const
 {
     std::vector<AABBMesh::hit_result> outs;
     std::vector<igl::Hit<float>> hits;
@@ -199,10 +283,10 @@ AABBMesh::query_ray_hits(const Vec3d &s, const Vec3d &dir) const
 
     // Remove duplicates. They sometimes appear, for example when the ray is cast
     // along an axis of a cube due to floating-point approximations in igl (?)
-    hits.erase(std::unique(hits.begin(), hits.end(),
-                           [](const igl::Hit<float>& a, const igl::Hit<float>& b)
-                           { return a.t == b.t; }),
-               hits.end());
+    if (!keep_coincident)
+        hits.erase(std::unique(hits.begin(), hits.end(),
+                               [](const igl::Hit<float>& a, const igl::Hit<float>& b) { return a.t == b.t; }),
+                   hits.end());
 
     //  Convert the igl::Hit<float> into hit_result
     outs.reserve(hits.size());

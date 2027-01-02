@@ -1,3 +1,4 @@
+#include "libslic3r/VirtualPrinter.hpp"
 #include "Bonjour.hpp"
 
 #include <boost/optional/optional.hpp>
@@ -887,6 +888,7 @@ Bonjour::priv::priv(std::string&& service)
 
 void Bonjour::priv::lookup_perform()
 {
+    if (virtual_printer()) return;
 	service_dn = (boost::format("_%1%._%2%.local") % service % protocol).str();
 
 	std::shared_ptr< boost::asio::io_context > io_service(new boost::asio::io_context);
@@ -974,6 +976,7 @@ void Bonjour::priv::lookup_perform()
 
 void Bonjour::priv::resolve_perform()
 {
+    if (virtual_printer()) return;
 	// reply callback is shared to every UDPSession which is called on same thread as io_service->run();
 	// thus no need to mutex replies in reply_callback, same should go with the timer
 	std::vector<BonjourReply> replies;

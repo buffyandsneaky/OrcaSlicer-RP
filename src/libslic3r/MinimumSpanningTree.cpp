@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <iterator>
+#include <limits>
 #include <algorithm>
 #include "Point.hpp"
 #include <vector>
@@ -24,9 +25,8 @@ inline double vsize2_with_unscale(const Point pt)
     return dot_with_unscale(pt, pt);
 }
 
-MinimumSpanningTree::MinimumSpanningTree(std::vector<Point> vertices) : adjacency_graph(prim(vertices))
+MinimumSpanningTree::MinimumSpanningTree(std::vector<Point> vertices) : adjacency_graph(prim(std::move(vertices)))
 {
-    //Just copy over the fields.
 }
 
 auto MinimumSpanningTree::prim(std::vector<Point> vertices) const -> AdjacencyGraph_t
@@ -47,52 +47,45 @@ auto MinimumSpanningTree::prim(std::vector<Point> vertices) const -> AdjacencyGr
     }
     result.reserve(vertices.size());
 
-    // For each vertex not yet in the tree: its shortest distance to the tree and the tree vertex it goes to.
-    // Every step visits all of them, so they are kept in plain arrays indexed by vertex.
-    std::vector<coordf_t> smallest_distance(vertices.size());
-    std::vector<size_t>   smallest_distance_to(vertices.size(), 0);
-    std::vector<size_t>   candidates;
-    candidates.reserve(vertices.size() - 1);
-    for (size_t vertex_index = 1; vertex_index < vertices.size(); vertex_index++)
-    {
-        smallest_distance[vertex_index] = vsize2_with_unscale(vertices[vertex_index] - vertices[0]);
-        candidates.push_back(vertex_index);
-    }
+    // Fuse relaxation and selection. Keep the active set contiguous as it shrinks.
+    // Preserve the original distance arithmetic, first parent on ties, and
+    // lexicographic choice of the next point (including duplicate positions).
+    struct Candidate {
+        Point    point;
+        Point    parent;
+        coordf_t distance;
+    };
+    std::vector<Candidate> pending;
+    pending.reserve(vertices.size() - 1);
+    const Point root = vertices.front();
+    for (size_t i = 1; i < vertices.size(); ++i)
+        pending.push_back({vertices[i], root, std::numeric_limits<coordf_t>::max()});
 
-    while (!candidates.empty()) //All of the vertices need to be in the tree at the end.
-    {
-        //Choose the closest vertex to connect to that is not yet in the tree.
-        //This search is O(V) right now, which can be made down to O(log(V)). This reduces the overall time complexity from O(V*V) to O(V*log(E)).
-        //However that requires an implementation of a heap that supports the decreaseKey operation, which is not in the std library.
-        // Break equal-distance ties on coordinates, so the choice does not depend on the order of the candidates.
+    Point added = root;
+    while (!pending.empty()) {
         size_t best = 0;
-        for (size_t candidate = 1; candidate < candidates.size(); candidate++)
-        {
-            const size_t a = candidates[candidate];
-            const size_t b = candidates[best];
-            if (smallest_distance[a] != smallest_distance[b] ? smallest_distance[a] < smallest_distance[b] : vertices[a] < vertices[b])
-                best = candidate;
-        }
-        const size_t closest = candidates[best];
-        candidates[best] = candidates.back(); //Remove it so we don't check for this point again.
-        candidates.pop_back();
-
-        //Add this point to the graph.
-        const Point& closest_point = vertices[closest];
-        const Point other_end = vertices[smallest_distance_to[closest]];
-        result[closest_point].push_back({closest_point, other_end});
-        result[other_end].push_back({other_end, closest_point});
-
-        //Update the distances of all points that are not in the graph.
-        for (const size_t candidate : candidates)
-        {
-            const coordf_t new_distance = vsize2_with_unscale(closest_point - vertices[candidate]);
-            if (new_distance < smallest_distance[candidate]) //New point is closer.
-            {
-                smallest_distance[candidate] = new_distance;
-                smallest_distance_to[candidate] = closest;
+        // Keep the current minimum in a register. Re-reading pending[best]
+        // inside the loop serializes candidate loads on large parts.
+        coordf_t best_distance = std::numeric_limits<coordf_t>::max();
+        for (size_t i = 0; i < pending.size(); ++i) {
+            Candidate &candidate = pending[i];
+            const coordf_t distance = vsize2_with_unscale(added - candidate.point);
+            if (distance < candidate.distance) {
+                candidate.distance = distance;
+                candidate.parent = added;
+            }
+            const coordf_t nearest = candidate.distance;
+            if (nearest < best_distance || (nearest == best_distance && candidate.point < pending[best].point)) {
+                best_distance = nearest;
+                best = i;
             }
         }
+        added = pending[best].point;
+        const Point parent = pending[best].parent;
+        result[added].push_back({added, parent});
+        result[parent].push_back({parent, added});
+        pending[best] = pending.back();
+        pending.pop_back();
     }
 
     return result;
@@ -105,6 +98,7 @@ std::vector<Point> MinimumSpanningTree::adjacent_nodes(Point node) const
     if (adjacency_entry != adjacency_graph.end())
     {
         const auto& edges = adjacency_entry->second;
+        result.reserve(edges.size());
         std::transform(edges.begin(), edges.end(), std::back_inserter(result),
                        [&node](const Edge& e) { return (e.start == node) ? e.end : e.start; });
     }
@@ -114,7 +108,7 @@ std::vector<Point> MinimumSpanningTree::adjacent_nodes(Point node) const
 std::vector<Point> MinimumSpanningTree::leaves() const
 {
     std::vector<Point> result;
-    for (std::pair<Point, std::vector<Edge>> node : adjacency_graph)
+    for (const auto &node : adjacency_graph)
     {
         if (node.second.size() <= 1) //Leaves are nodes that have only one adjacent edge, or just the one node if the tree contains one node.
         {
@@ -127,9 +121,9 @@ std::vector<Point> MinimumSpanningTree::leaves() const
 std::vector<Point> MinimumSpanningTree::vertices() const
 {
     std::vector<Point> result;
-    using MapValue = std::pair<Point, std::vector<Edge>>;
+    result.reserve(adjacency_graph.size());
     std::transform(adjacency_graph.begin(), adjacency_graph.end(), std::back_inserter(result),
-                   [](const MapValue& node) { return node.first; });
+                   [](const auto& node) { return node.first; });
     return result;
 }
 

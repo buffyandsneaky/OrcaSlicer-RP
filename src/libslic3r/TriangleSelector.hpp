@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cassert>
+#include <boost/dynamic_bitset.hpp>
 #include <cereal/access.hpp>
 #include <algorithm>
 #include <cfloat>
@@ -78,6 +79,9 @@ protected:
     struct Vertex;
 
 public:
+    // One bit per original face of this volume. Subdivision leaves keep their original face ID.
+    using FacetMask = boost::dynamic_bitset<std::uint64_t>;
+
     enum CursorType {
         CIRCLE,
         SPHERE,
@@ -171,6 +175,10 @@ public:
         static std::unique_ptr<Cursor> cursor_factory(const Vec3f &first_center, const Vec3f &second_center, const Vec3f &camera_pos, const float cursor_radius, const CursorType cursor_type, const Transform3d &trafo_matrix, const ClippingPlane &clipping_plane)
         {
             assert(cursor_type == TriangleSelector::CursorType::CIRCLE || cursor_type == TriangleSelector::CursorType::SPHERE);
+            // Held mouse events can repeat a pixel at a turn. A zero-length
+            // swept rectangle has no side normal and must use its end cap.
+            if (first_center == second_center)
+                return SinglePointCursor::cursor_factory(first_center, camera_pos, cursor_radius, cursor_type, trafo_matrix, clipping_plane);
             if (cursor_type == TriangleSelector::CursorType::SPHERE)
                 return std::make_unique<TriangleSelector::Capsule3D>(first_center, second_center, camera_pos, cursor_radius, trafo_matrix, clipping_plane);
             else
@@ -378,7 +386,8 @@ public:
                       bool                      triangle_splitting,            // If triangles will be split base on the cursor or not
                       float                     highlight_by_angle_deg = 0.f,  // The maximal angle of overhang. If it is set to a non-zero value, it is possible to paint only the triangles of overhang defined by this angle in degrees.
                       const Vec3f              &up_direction = Vec3f::UnitZ(), // Up direction for overhang detection (accounts for build plate tilt)
-                      bool                      select_partially = false);     // Select a triangle if it's partially in the cursor but too small to be subdivided
+                      bool                      select_partially = false,      // Select a triangle if it's partially in the cursor but too small to be subdivided
+                      const FacetMask          *editable_facets = nullptr);    // Optional original-face selection for this brush operation
 
     void seed_fill_select_triangles(const Vec3f        &hit,                          // point where to start
                                     int                 facet_start,                  // facet of the original mesh (unsplit) that the hit point belongs to
@@ -426,6 +435,9 @@ public:
     // paint - the pieces of a triangle a brush stroke only partly covered - across a refinement of
     // the same surface, instead of having to round each source triangle to wholly painted or not.
     indexed_triangle_set get_facets_strict(EnforcerBlockerType state, std::vector<int> *out_source = nullptr) const;
+    // The same for every state below num_states in one pass: out_indices[state] are the .indices of
+    // get_facets_strict(state), and the returned vertices are the array which all of them share.
+    std::vector<stl_vertex> get_facets_strict(size_t num_states, std::vector<std::vector<stl_triangle_vertex_indices>> &out_indices) const;
     // Get edges around the selected area by seed fill.
     std::vector<Vec2i32> get_seed_fill_contour() const;
 
@@ -437,6 +449,33 @@ public:
 
     // Clear everything and make the tree empty.
     void reset();
+    void set_paint_region(std::shared_ptr<const FacetMask> region);
+    const std::shared_ptr<const FacetMask> &shared_paint_region() const { return m_paint_region; }
+    const FacetMask *paint_region() const { return m_paint_region.get(); }
+    bool editable_original(size_t facet) const {
+        return !m_paint_region || (facet < m_paint_region->size() && m_paint_region->test(facet));
+    }
+    void erase_paint();
+    struct TraversalStats {
+        const char *stage = "Idle";
+        size_t candidates = 0;
+        double ms = 0.;
+    };
+    const TraversalStats &traversal_stats() const { return m_traversal_stats; }
+    // History pages bound the work on release. GPU batches use a larger page
+    // to keep draw calls low and split only edited tiles out of those batches.
+    static constexpr int paint_page_size = 512;
+    static constexpr int render_page_size = 4096;
+    static constexpr int render_tile_size = 256;
+    static_assert(render_page_size % render_tile_size == 0 && paint_page_size % render_tile_size == 0);
+    uint64_t annotation_revision() const { return m_annotation_revision; }
+    const FacetMask &dirty_model_pages() const { return m_dirty_model_pages; }
+    TriangleSplittingData serialize_page(size_t page) const;
+    void restore_page(size_t page, const TriangleSplittingData &data, EnforcerBlockerType max_state);
+    bool model_paint_changed() const { return m_model_paint_changed; }
+    void acknowledge_model_paint(uint64_t revision = 0);
+    // Reuse clean ranges from the last acknowledged model annotation.
+    TriangleSplittingData serialize_for_model(const TriangleSplittingData &previous, uint64_t revision);
 
     // Remove all unnecessary data.
     void garbage_collect();
@@ -461,6 +500,8 @@ public:
 
     // For all triangles, remove the flag indicating that the triangle was selected by seed fill.
     void seed_fill_unselect_all_triangles();
+    // Original triangles with any selected leaf. Smart fill selects whole originals.
+    const FacetMask &seed_fill_originals() const { return m_preview_roots; }
 
     // Shift all triangle states >= threshold by delta (used when inserting filaments)
     void shift_states_above(EnforcerBlockerType threshold, int delta);
@@ -575,6 +616,21 @@ protected:
     bool verify_triangle_neighbors(const Triangle& tr, const Vec3i32& neighbors) const;
 
 
+    // Geometry batches and serialization ranges share stable original-face indices.
+    FacetMask m_dirty_paint_pages;
+    FacetMask m_dirty_render_tiles;
+    bool m_locked_geometry_changed = true;
+    bool m_contour_changed = true;
+    void mark_paint_changed(int original);
+    template<class Fn> void visit_leaves(int index, const Fn &visit) {
+        Triangle &triangle = m_triangles[index];
+        if (!triangle.is_split())
+            visit(triangle);
+        else
+            for (int i = 0; i <= triangle.number_of_split_sides(); ++i)
+                visit_leaves(triangle.children[i], visit);
+    }
+
     // Lists of vertices and triangles, both original and new
     std::vector<Vertex> m_vertices;
     std::vector<Triangle> m_triangles;
@@ -593,6 +649,7 @@ protected:
 
     // Number of original vertices and triangles.
     int m_orig_size_vertices = 0;
+    std::shared_ptr<const FacetMask> m_paint_region;
     int m_orig_size_indices = 0;
 
     // ORCA Plane of the facet the coplanar_select_triangles() selection started from, and the faces selected for being enclosed
@@ -606,6 +663,35 @@ protected:
 
     // Private functions:
 private:
+    struct VisitMarks {
+        std::vector<uint64_t> words;
+        std::vector<size_t> touched;
+        void begin(size_t count) {
+            for (size_t word : touched)
+                words[word] = 0;
+            touched.clear();
+            if (words.size() < (count + 63) / 64)
+                words.resize((count + 63) / 64);
+        }
+        bool contains(size_t i) const { return (words[i / 64] >> (i % 64)) & 1; }
+        void mark(size_t i) {
+            auto &word = words[i / 64];
+            if (!word)
+                touched.push_back(i / 64);
+            word |= uint64_t(1) << (i % 64);
+        }
+    } m_visited;
+    TraversalStats m_traversal_stats;
+    FacetMask m_possible_paint_pages;
+    FacetMask m_dirty_model_pages;
+    std::vector<uint64_t> m_page_states;
+    uint64_t m_annotation_revision = 0;
+    TriangleSplittingData serialize_impl(const TriangleSplittingData *previous, std::vector<uint64_t> *page_states, size_t only_page = FacetMask::npos) const;
+    bool m_has_preview = false;
+    FacetMask m_preview_roots;
+    bool m_model_paint_changed = false;
+    void preview_leaf(Triangle &triangle);
+
     // ORCA Faces of the original mesh planar fill takes. Those from enclosed_begin on are enclosed, not connected to facet_start.
     std::vector<int> coplanar_facets(int facet_start, const PlaneRange &range, bool connected, const Transform3d &trafo_no_translate,
                                      float highlight_by_angle_deg, const Vec3f &up_direction, size_t &enclosed_begin) const;
@@ -644,11 +730,11 @@ private:
     bool verify_triangle_midpoints(const Triangle& tr) const;
 #endif // NDEBUG
 
-    void get_facets_strict_recursive(
-        const Triangle                              &tr,
-        const Vec3i32                                 &neighbors,
-        EnforcerBlockerType                          state,
-        std::vector<stl_triangle_vertex_indices>    &out_triangles) const;
+    // The vertices in use, and where each vertex of the selector went.
+    std::vector<stl_vertex> referenced_vertices(std::vector<int> &vertex_map) const;
+    // out_of(state) is the list for the triangles of a state, nullptr to leave them out.
+    template<class OutOf>
+    void get_facets_strict_recursive(const Triangle &tr, const Vec3i32 &neighbors, const OutOf &out_of) const;
     void get_facets_split_by_tjoints(const Vec3i32 &vertices, const Vec3i32 &neighbors, std::vector<stl_triangle_vertex_indices> &out_triangles) const;
 
     void get_seed_fill_contour_recursive(int facet_idx, const Vec3i32 &neighbors, const Vec3i32 &neighbors_propagated, std::vector<Vec2i32> &edges_out) const;

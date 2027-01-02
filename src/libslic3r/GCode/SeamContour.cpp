@@ -8,6 +8,7 @@
 #include <functional>
 #include <vector>
 #include <limits>
+#include <mutex>
 #include <utility>
 
 namespace Slic3r::SeamContour {
@@ -33,47 +34,83 @@ double box_distance(const Contour &c, const Vec2d &p) {
     return ((c.min - p).cwiseMax(Vec2d::Zero()) + (p - c.max).cwiseMax(Vec2d::Zero())).norm();
 }
 
-Foot closest(const Contour &c, const Vec2d &p, double stop = -1.0,
+double squared_box_distance(const EdgeBlock &block, const Vec2d &p) {
+    return ((block.min - p).cwiseMax(Vec2d::Zero()) + (p - block.max).cwiseMax(Vec2d::Zero())).squaredNorm();
+}
+
+// More than the rounding of a distance in mm. A block is passed over only if it is farther than this
+// beyond the distance in question, thus the result is the one of testing every edge.
+constexpr double rounding = 1e-9;
+
+// Calls visit(first, last) for the edges of every block that is not farther than reach.
+template<class Visit>
+void for_near_edges(const Contour &c, const Vec2d &p, const double &reach, const Visit &visit) {
+    for (size_t i = 0; i < c.blocks.size(); ++i)
+        if (squared_box_distance(c.blocks[i], p) <= (reach + rounding) * (reach + rounding))
+            if (!visit(i * EdgeBlock::size, std::min(c.points.size(), (i + 1) * EdgeBlock::size))) return;
+}
+
+// The closest point on the contour, or on its edges that face like source_normals. It is only needed up to limit:
+// a farther result may be any point beyond the limit, or none. A result within stop needs no exact closest point.
+Foot closest(const Contour &c, const Vec2d &p, double limit, double stop = -1.0,
              const std::vector<Vec2d> *source_normals = nullptr, double normal_cosine = 0.0) {
     Foot result;
-    if (stop >= 0.0 && !source_normals)
-        for (const Vec2d &vertex : c.points)
-            if ((vertex - p).norm() <= stop) return {vertex, (vertex - p).norm()};
-    for (size_t i = 0; i < c.points.size(); ++i) {
-        const Vec2d &a = c.points[i];
-        const Vec2d d = c.points[(i + 1) % c.points.size()] - a;
-        const double length2 = d.squaredNorm();
-        if (source_normals) {
-            if (length2 <= 1e-18) continue;
-            const Vec2d normal = (c.hole ? -1.0 : 1.0) * Vec2d(d.y(), -d.x()) / std::sqrt(length2);
-            // A thin contour's nearest opposite side must not hide its slightly farther facing side.
-            if (std::none_of(source_normals->begin(), source_normals->end(), [&](const Vec2d &n) {
-                    return n.dot(normal) >= normal_cosine;
-                })) continue;
-        }
-        const double t = length2 > 0.0 ? std::clamp((p - a).dot(d) / length2, 0.0, 1.0) : 0.0;
-        const Vec2d q = a + t * d;
-        const double distance = (q - p).norm();
-        if (distance < result.distance) result = {q, distance};
-        if (result.distance <= stop) break; // A proximity certificate needs no exact closest point.
+    if (stop >= 0.0 && !source_normals) {
+        for_near_edges(c, p, stop, [&](size_t first, size_t last) {
+            for (size_t i = first; i < last; ++i)
+                if (const double distance = (c.points[i] - p).norm(); distance <= stop) {
+                    result = {c.points[i], distance};
+                    return false;
+                }
+            return true;
+        });
+        if (result.distance <= stop) return result;
     }
+    double reach = limit;
+    for_near_edges(c, p, reach, [&](size_t first, size_t last) {
+        for (size_t i = first; i < last; ++i) {
+            const Vec2d &a = c.points[i];
+            const Vec2d d = c.points[(i + 1) % c.points.size()] - a;
+            const double length2 = d.squaredNorm();
+            const double t = length2 > 0.0 ? std::clamp((p - a).dot(d) / length2, 0.0, 1.0) : 0.0;
+            const Vec2d q = a + t * d;
+            const double distance = (q - p).norm();
+            if (!(distance < result.distance)) continue;
+            if (source_normals) {
+                if (length2 <= 1e-18) continue;
+                const Vec2d normal = (c.hole ? -1.0 : 1.0) * Vec2d(d.y(), -d.x()) / std::sqrt(length2);
+                // A thin contour's nearest opposite side must not hide its slightly farther facing side.
+                if (std::none_of(source_normals->begin(), source_normals->end(), [&](const Vec2d &n) {
+                        return n.dot(normal) >= normal_cosine;
+                    })) continue;
+            }
+            result = {q, distance};
+            reach = std::min(limit, distance);
+            if (distance <= stop) return false;
+        }
+        return true;
+    });
     return result;
 }
 
 std::vector<Vec2d> normals(const Contour &c, const Vec2d &p) {
     std::vector<Vec2d> result;
-    for (size_t i = 0; i < c.points.size(); ++i) {
-        const Vec2d &a = c.points[i];
-        const Vec2d d = c.points[(i + 1) % c.points.size()] - a;
-        if (d.squaredNorm() <= 1e-18) continue;
-        const double t = std::clamp((p - a).dot(d) / d.squaredNorm(), 0.0, 1.0);
-        // Every caller supplies a vertex or closest foot on this boundary; avoid a second full search.
-        if ((a + t * d - p).norm() <= 1e-6) {
-            // Candidate polygons are CCW; a hole has material on their opposite side.
-            const Vec2d n(d.y(), -d.x());
-            result.push_back((c.hole ? -1.0 : 1.0) * n.normalized());
+    constexpr double on_boundary = 1e-6;
+    for_near_edges(c, p, on_boundary, [&](size_t first, size_t last) {
+        for (size_t i = first; i < last; ++i) {
+            const Vec2d &a = c.points[i];
+            const Vec2d d = c.points[(i + 1) % c.points.size()] - a;
+            if (d.squaredNorm() <= 1e-18) continue;
+            const double t = std::clamp((p - a).dot(d) / d.squaredNorm(), 0.0, 1.0);
+            // Every caller supplies a vertex or closest foot on this boundary; avoid a second full search.
+            if ((a + t * d - p).norm() <= on_boundary) {
+                // Candidate polygons are CCW; a hole has material on their opposite side.
+                const Vec2d n(d.y(), -d.x());
+                result.push_back((c.hole ? -1.0 : 1.0) * n.normalized());
+            }
         }
-    }
+        return true;
+    });
     return result;
 }
 
@@ -96,11 +133,16 @@ bool Resolver::in_material(size_t layer, const Vec2d &p) const {
         const Contour &c = m_layers[layer][index];
         if (!c.reliable) continue; // select() already falls back wherever unknown geometry can affect a probe.
         if ((p.array() < c.min.array()).any() || (p.array() > c.max.array()).any()) continue;
-        for (size_t i = 0; i < c.points.size(); ++i) {
-            const Vec2d &a = c.points[i], &b = c.points[(i + 1) % c.points.size()];
-            if ((a.y() > p.y()) != (b.y() > p.y()) &&
-                p.x() < a.x() + (p.y() - a.y()) * (b.x() - a.x()) / (b.y() - a.y()))
-                inside = !inside;
+        for (size_t block = 0; block < c.blocks.size(); ++block) {
+            // Edges beside the point or left of it do not cross the ray.
+            const EdgeBlock &box = c.blocks[block];
+            if (p.y() < box.min.y() || p.y() > box.max.y() || p.x() > box.max.x() + rounding) continue;
+            for (size_t i = block * EdgeBlock::size; i < std::min(c.points.size(), (block + 1) * EdgeBlock::size); ++i) {
+                const Vec2d &a = c.points[i], &b = c.points[(i + 1) % c.points.size()];
+                if ((a.y() > p.y()) != (b.y() > p.y()) &&
+                    p.x() < a.x() + (p.y() - a.y()) * (b.x() - a.x()) / (b.y() - a.y()))
+                    inside = !inside;
+            }
         }
     }
     return inside;
@@ -109,7 +151,7 @@ bool Resolver::in_material(size_t layer, const Vec2d &p) const {
 bool Resolver::near_boundary(size_t layer, const Vec2d &p, double noise) const {
     for (size_t index : query(layer, p, noise)) {
         const Contour &c = m_layers[layer][index];
-        if (box_distance(c, p) <= noise && closest(c, p, noise).distance <= noise) return true;
+        if (box_distance(c, p) <= noise && closest(c, p, noise, noise).distance <= noise) return true;
     }
     return false;
 }
@@ -125,6 +167,16 @@ Resolver::Resolver(Layers layers, Options options, std::function<void()> throw_i
             c.min = Vec2d::Constant(std::numeric_limits<double>::infinity());
             c.max = -c.min;
             for (const Vec2d &p : c.points) { c.min = c.min.cwiseMin(p); c.max = c.max.cwiseMax(p); }
+            c.blocks.clear();
+            for (size_t first = 0; first < c.points.size(); first += EdgeBlock::size) {
+                EdgeBlock block{c.points[first], c.points[first]};
+                for (size_t k = first + 1; k <= std::min(c.points.size(), first + EdgeBlock::size); ++k) {
+                    const Vec2d &p = c.points[k % c.points.size()]; // The last edge ends in the next block.
+                    block.min = block.min.cwiseMin(p);
+                    block.max = block.max.cwiseMax(p);
+                }
+                c.blocks.push_back(block);
+            }
             if (!c.points.empty()) boxes.push_back({j, AABBTreeIndirect::Tree2d::BoundingBox(c.min, c.max)});
         }
         // Build once per layer; all seeds, reverse matches and material probes reuse the boxes.
@@ -156,9 +208,9 @@ Result Resolver::select(size_t layer, size_t contour, const Vec2d &p, int direct
             (c.max - source.max).cwiseAbs().maxCoeff() <= bounds) fast.push_back(i);
     }
     const auto source_normals = normals(source, p);
-    const auto compatible_foot = [&](const Contour &c) {
+    const auto compatible_foot = [&](const Contour &c, double limit) {
         // Across a type change, use the closest patch itself: another side can mimic a shifted annulus.
-        return closest(c, p, -1.0, c.hole == source.hole ? &source_normals : nullptr,
+        return closest(c, p, limit, -1.0, c.hole == source.hole ? &source_normals : nullptr,
                        m_options.normal_cosine);
     };
     const auto normal_agreement = [&](const Contour &c, const Vec2d &foot) {
@@ -170,13 +222,13 @@ Result Resolver::select(size_t layer, size_t contour, const Vec2d &p, int direct
     };
     if (fast.size() == 1) {
         const size_t index = fast.front();
-        const Foot foot = compatible_foot(next[index]);
+        const Foot foot = compatible_foot(next[index], noise);
         // Bounds alone cannot certify a wall: only a near-coincident, consistently oriented patch can.
         if (foot.distance <= noise && normal_agreement(next[index], foot.point) >= m_options.normal_cosine) {
             bool competing = false;
             for (size_t other : nearby) {
                 if (other == index || box_distance(next[other], p) > noise) continue;
-                const Foot alternative = compatible_foot(next[other]);
+                const Foot alternative = compatible_foot(next[other], noise);
                 if (alternative.distance <= noise &&
                     normal_agreement(next[other], alternative.point) >= m_options.normal_cosine) {
                     competing = true;
@@ -196,7 +248,7 @@ Result Resolver::select(size_t layer, size_t contour, const Vec2d &p, int direct
     }
     std::vector<Witness> witnessed;
     for (size_t i : nearby) {
-        const Foot foot = compatible_foot(next[i]);
+        const Foot foot = compatible_foot(next[i], radius);
         if (foot.distance > radius) continue;
         const double agreement = normal_agreement(next[i], foot.point);
         if (agreement < m_options.normal_cosine) continue;
@@ -247,13 +299,17 @@ Result Resolver::resolve(size_t layer, size_t contour, size_t vertex, int direct
     if (!std::isfinite(radius)) return result;
     // Alternative seeds may have different widths; their actual KD search radii cannot share a cache entry.
     const Key key(layer, contour, vertex, direction, radius);
-    const auto cached = m_cache.find(key);
-    if (cached != m_cache.end()) return cached->second;
+    {
+        const std::lock_guard<std::mutex> lock(m_cache_mutex);
+        const auto cached = m_cache.find(key);
+        if (cached != m_cache.end()) return cached->second;
+    }
     const ptrdiff_t target = ptrdiff_t(layer) + direction;
     if (target >= 0 && size_t(target) < m_layers.size() && source.points.size() >= 3) {
         const Vec2d &p = source.points.at(vertex);
         result = select(layer, contour, p, direction, radius, true);
     }
+    const std::lock_guard<std::mutex> lock(m_cache_mutex);
     m_cache.emplace(key, result);
     return result;
 }

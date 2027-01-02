@@ -626,8 +626,18 @@ Semver VendorCacheFile::usable_version(const std::string& path, const std::strin
 }
 
 // static
-bool VendorCacheFile::carries_preset(const std::string& path, const std::string& vendor_name,
-                                     Preset::Type type, const std::string& preset_name, bool renamed)
+std::string VendorCacheFile::header_stamp(const std::string& path)
+{
+    boost::nowide::ifstream input(path, std::ios::binary);
+    CacheFileHeader header;
+    if (!input.read(reinterpret_cast<char*>(&header), sizeof(header)) || header.magic != CACHE_MAGIC)
+        return {};
+    return std::string(reinterpret_cast<const char*>(&header), sizeof(header));
+}
+
+template<class Visitor>
+static bool visit_preset_names(const std::string& path, const std::string& vendor_name,
+                               Preset::Type type, Visitor visit)
 {
     std::string blob;
     if (! read_cache_blob(path, blob))
@@ -650,18 +660,44 @@ bool VendorCacheFile::carries_preset(const std::string& path, const std::string&
             ar(cnt);
             for (uint32_t i = 0; i < cnt; ++ i) {
                 visit_entry(ar, entry, [&] { skip_config(ar, dict); });
-                if (kind == type && (renamed ? std::find(entry.renamed_from.begin(), entry.renamed_from.end(), preset_name) != entry.renamed_from.end() :
-                                               entry.name == preset_name))
+                if (kind == type && visit(entry))
                     return true;
             }
             if (kind == type)
-                return false;
+                return true;
         }
         return false;
     } catch (const std::exception& e) {
         BOOST_LOG_TRIVIAL(warning) << "VendorCacheFile: could not read preset names from " << path << ": " << e.what();
         return false;
     }
+}
+
+bool VendorCacheFile::carries_preset(const std::string& path, const std::string& vendor_name,
+                                     Preset::Type type, const std::string& preset_name, bool renamed)
+{
+    bool found = false;
+    visit_preset_names(path, vendor_name, type, [&](const CachedPreset& entry) {
+        found = renamed ? std::find(entry.renamed_from.begin(), entry.renamed_from.end(), preset_name) != entry.renamed_from.end() :
+                          entry.name == preset_name;
+        return found;
+    });
+    return found;
+}
+
+bool VendorCacheFile::read_preset_names(const std::string& path, const std::string& vendor_name, Preset::Type type,
+                                        std::unordered_set<std::string>& exact, std::unordered_set<std::string>& legacy)
+{
+    std::unordered_set<std::string> current, old;
+    if (!visit_preset_names(path, vendor_name, type, [&](const CachedPreset& entry) {
+            current.insert(entry.name);
+            old.insert(entry.renamed_from.begin(), entry.renamed_from.end());
+            return false;
+        }))
+        return false;
+    exact.swap(current);
+    legacy.swap(old);
+    return true;
 }
 
 } // namespace Slic3r

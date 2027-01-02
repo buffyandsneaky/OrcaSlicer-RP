@@ -1,13 +1,17 @@
 #ifndef TOOL_ORDER_UTILS_HPP
 #define TOOL_ORDER_UTILS_HPP
 
+#include <cstddef>
 #include <utility>
 #include <vector>
 #include <optional>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <set>
+#include <tuple>
 #include <unordered_set>
 #include <unordered_map>
 #include "../MultiNozzleUtils.hpp"
@@ -204,6 +208,61 @@ int reorder_filaments_for_minimum_flush_volume(const std::vector<unsigned int> &
 // Order filaments within a per-nozzle grouping result (multi-nozzle extruders). Threads a
 // NozzleStatusRecorder describing the initial physical nozzle occupancy so the reorder can reward
 // keeping an already-loaded filament in place.
+// The filaments of consecutive layers, one layer after the other, without a separate allocation for each of them.
+struct LayerSequences
+{
+    std::vector<unsigned int> filaments;
+    std::vector<size_t>       layer_ends; // where each layer ends in filaments
+
+    size_t              size() const { return layer_ends.size(); }
+    const unsigned int* begin(size_t layer) const { return filaments.data() + (layer == 0 ? 0 : layer_ends[layer - 1]); }
+    const unsigned int* end(size_t layer) const { return filaments.data() + layer_ends[layer]; }
+    void                end_layer() { layer_ends.push_back(filaments.size()); }
+};
+
+// The filament order of one nozzle in every layer, and what it purges.
+struct NozzleOrder
+{
+    int            cost{ 0 };
+    LayerSequences sequences;
+};
+
+// Remembers the orders found while many groupings of the same print are compared. The order of a nozzle only depends on its
+// filaments, its extruder and the filament loaded at the start, as long as the layers, the purge volumes and the custom
+// sequences stay the same. Safe to share between threads.
+class NozzleOrderCache
+{
+public:
+    struct Key
+    {
+        int                       extruder_id;
+        int                       loaded_filament; // -1 if there is none
+        std::vector<unsigned int> filaments;
+        bool operator<(const Key& other) const
+        {
+            return std::tie(extruder_id, loaded_filament, filaments) < std::tie(other.extruder_id, other.loaded_filament, other.filaments);
+        }
+    };
+
+    std::shared_ptr<const NozzleOrder> find(const Key& key) const;
+    void                               store(const Key& key, const std::shared_ptr<const NozzleOrder>& order);
+
+private:
+    mutable std::mutex                                m_mutex;
+    std::map<Key, std::shared_ptr<const NozzleOrder>> m_orders;
+    size_t                                            m_stored_layers{ 0 };
+};
+
+// Writes the order into layer_sequences, unless it is null.
+int reorder_filaments_for_multi_nozzle_extruder(const std::vector<unsigned int>& filament_lists,
+                                                const MultiNozzleUtils::LayeredNozzleGroupResult& nozzle_group_result,
+                                                const std::vector<std::vector<unsigned int>>& layer_filaments,
+                                                const std::vector<FlushMatrix>& flush_matrix,
+                                                const std::function<bool(int,std::vector<int>&)>& get_custom_seq,
+                                                LayerSequences* layer_sequences,
+                                                const MultiNozzleUtils::NozzleStatusRecorder& initial_status = {},
+                                                NozzleOrderCache* order_cache = nullptr);
+
 int reorder_filaments_for_multi_nozzle_extruder(const std::vector<unsigned int>& filament_lists,
                                                 const MultiNozzleUtils::LayeredNozzleGroupResult& nozzle_group_result,
                                                 const std::vector<std::vector<unsigned int>>& layer_filaments,

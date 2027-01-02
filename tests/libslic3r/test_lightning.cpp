@@ -6,6 +6,8 @@
 #include <limits>
 
 #include "libslic3r/BoundingBox.hpp"
+#include "libslic3r/ExPolygon.hpp"
+#include "libslic3r/Fill/FillRectilinear.hpp"
 #include "libslic3r/Fill/Lightning/DistanceField.hpp"
 #include "libslic3r/Point.hpp"
 #include "libslic3r/Polygon.hpp"
@@ -45,4 +47,29 @@ TEST_CASE("Lightning distance field hands out each sample once when the overhang
         distance_field.update(location + Point(0, cell_size), location);
     }
     CHECK(sample_outside_outlines);
+}
+
+TEST_CASE("Lightning samples stay on the layer grid and outside holes with either contour winding", "[Lightning][Regression]")
+{
+    const coord_t step = scaled<coord_t>(1.);
+    const BoundingBox grid(Point(-100 * step, -10 * step), Point(100 * step, 10 * step));
+    const coord_t half = step / 2;
+    const coord_t edge = 3 * step + half;
+    ExPolygon island(BoundingBox(Point(-edge, -edge), Point(edge, edge)).polygon());
+    island.holes.emplace_back(BoundingBox(Point(-half, -half), Point(half, half)).polygon());
+    island.holes.front().reverse();
+    if (GENERATE(false, true)) {
+        island.contour.reverse();
+        island.holes.front().reverse();
+    }
+
+    Points expected;
+    for (int x = -3; x <= 3; ++x)
+        for (int y = -3; y <= 3; ++y)
+            if (x != 0 || y != 0)
+                expected.emplace_back(x * step, y * step);
+    const Points samples = sample_grid_pattern(island, step, grid);
+    REQUIRE(samples.size() == expected.size());
+    for (size_t i = 0; i < samples.size(); ++i)
+        CHECK(samples[i] == expected[i]);
 }

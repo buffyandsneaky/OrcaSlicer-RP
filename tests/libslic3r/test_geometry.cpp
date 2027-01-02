@@ -27,6 +27,8 @@
 #include "libslic3r/libslic3r.h"
 #include <cstddef>
 #include <cstdlib>
+#include <algorithm>
+#include <cstdint>
 #include <math.h>
 #include <functional>
 #include <string>
@@ -876,4 +878,23 @@ TEST_CASE("Skew is detected with and without a mirror", "[Geometry]")
     const bool mirrored = GENERATE(false, true);
     const Transform3d matrix = Transform3d(test_rotations()[2]) * skewed * Geometry::scale_transform(Vec3d(mirrored ? -1. : 1., 1., 1.));
     CHECK(Geometry::Transformation(matrix).has_skew());
+}
+
+TEST_CASE("The convex hull of many points equals the hull of the hulls of their parts", "[Geometry]")
+{
+    Points   points;
+    uint32_t value = 12345;
+    const auto next = [&value] { return coord_t((value = value * 1664525u + 1013904223u) >> 12); };
+    for (size_t i = 0; i < 250000; ++i) {
+        const coord_t x = next(), y = next();
+        points.emplace_back(x, y);
+        if (i % 10 == 0)
+            points.emplace_back(x, y);
+    }
+    Points corners;
+    for (size_t begin = 0; begin < points.size(); begin += 50000)
+        append(corners, Geometry::convex_hull(Points(points.begin() + begin, points.begin() + std::min(points.size(), begin + 50000))).points);
+    const Polygon hull = Geometry::convex_hull(points);
+    REQUIRE(hull.points.size() > 10);
+    CHECK(hull.points == Geometry::convex_hull(corners).points);
 }

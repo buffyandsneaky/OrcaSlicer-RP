@@ -243,6 +243,37 @@ bool installs(const std::map<std::string, std::string>& section, const Preset& p
     return has(preset.name) || std::any_of(preset.renamed_from.begin(), preset.renamed_from.end(), has);
 }
 
+void refresh_installed_filaments(PresetBundle& bundle, AppConfig& config, const std::map<std::string, std::string>& section)
+{
+    // What is installed then is the app's rule, as the next start applies it: an installed printer that no installed
+    // filament fits gets its default filaments again, into the section, and every filament is shown as the section says.
+    // The rule takes the printers shown for installed, as they are at a start, where load_selections() has just shown
+    // the installed ones (PresetBundle::load_installed_printers()). A running app also shows printers it does not
+    // install, for this session only: one selected while not installed, a bound one in the sidebar's list. Those are
+    // hidden while the rule runs and shown again after it, so that the section gets no filament for them.
+    config.set_section(AppConfig::SECTION_FILAMENTS, section);
+    {
+        std::vector<bool> shown;
+        for (const Preset& printer : bundle.printers)
+            shown.push_back(printer.is_visible);
+        ScopeGuard show_again([&bundle, &shown] {
+            size_t i = 0;
+            for (Preset& printer : bundle.printers)
+                printer.is_visible = shown[i++];
+        });
+        // What load_installed_printers() does to the printers, without its rebuild of the alias and rename maps, which
+        // counts a duplicate rename as a load error again.
+        for (Preset& printer : bundle.printers)
+            printer.set_visible_from_appconfig(config);
+        bundle.load_installed_filaments(config);
+    }
+    // A filament a slot holds stays shown, installed or not, as the slot's selector shows it
+    // (PlaterPresetComboBox::update()); the tabs' selectors are refreshed before the slots' are.
+    for (const std::string& name : bundle.filament_presets)
+        if (Preset* preset = bundle.filaments.find_preset(name, false); preset != nullptr)
+            preset->is_visible = true;
+}
+
 Outcome<InstalledFilaments> change_filaments(const InstallFilamentsArgs& args, bool install)
 {
     assert(wxThread::IsMain());
@@ -282,33 +313,7 @@ Outcome<InstalledFilaments> change_filaments(const InstallFilamentsArgs& args, b
     if (edited.empty())
         return out;
 
-    // What is installed then is the app's rule, as the next start applies it: an installed printer that no installed
-    // filament fits gets its default filaments again, into the section, and every filament is shown as the section says.
-    // The rule takes the printers shown for installed, as they are at a start, where load_selections() has just shown
-    // the installed ones (PresetBundle::load_installed_printers()). A running app also shows printers it does not
-    // install, for this session only: one selected while not installed, a bound one in the sidebar's list. Those are
-    // hidden while the rule runs and shown again after it, so that the section gets no filament for them.
-    config.set_section(AppConfig::SECTION_FILAMENTS, section);
-    {
-        std::vector<bool> shown;
-        for (const Preset& printer : bundle.printers)
-            shown.push_back(printer.is_visible);
-        ScopeGuard show_again([&bundle, &shown] {
-            size_t i = 0;
-            for (Preset& printer : bundle.printers)
-                printer.is_visible = shown[i++];
-        });
-        // What load_installed_printers() does to the printers, without its rebuild of the alias and rename maps, which
-        // counts a duplicate rename as a load error again.
-        for (Preset& printer : bundle.printers)
-            printer.set_visible_from_appconfig(config);
-        bundle.load_installed_filaments(config);
-    }
-    // A filament a slot holds stays shown, installed or not, as the slot's selector shows it
-    // (PlaterPresetComboBox::update()); the tabs' selectors are refreshed before the slots' are.
-    for (const std::string& name : bundle.filament_presets)
-        if (Preset* preset = bundle.filaments.find_preset(name, false); preset != nullptr)
-            preset->is_visible = true;
+    refresh_installed_filaments(bundle, config, section);
     const std::map<std::string, std::string> result = config.get_section(AppConfig::SECTION_FILAMENTS);
     for (const Preset* preset : edited)
         if (installs(result, *preset) == install)
@@ -711,6 +716,19 @@ Outcome<Done> apply_install_set(const InstallSet& set, PresetChanges changes)
     const auto  old_enabled_filaments = app_config->has_section(AppConfig::SECTION_FILAMENTS) ?
                                             app_config->get_section(AppConfig::SECTION_FILAMENTS) :
                                             std::map<std::string, std::string>();
+
+    // An unchanged guide or a filament visibility edit is not a printer
+    // switch. Reloading the bundle here loses external 3MF presets and
+    // reselects system defaults even when nothing in the project is dirty.
+    if (enabled_vendors == old_enabled_vendors && !preset_bundle->printers.only_default_printers()) {
+        if (enabled_filaments != old_enabled_filaments) {
+            refresh_installed_filaments(*preset_bundle, *app_config, enabled_filaments);
+            app_config->save();
+            if (app.mainframe)
+                app.mainframe->update_side_preset_ui();
+        }
+        return Done{};
+    }
 
     // The reload drops the presets' unsaved changes: they are asked about, or the caller's answer applies.
     bool keep_changes = false;

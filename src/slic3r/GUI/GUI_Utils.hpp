@@ -138,6 +138,13 @@ void update_dark_ui(wxWindow* window);
 #endif
 
 extern std::deque<wxDialog*> dialogStack;
+// Ends every open dialog, the topmost first, and calls then from the main loop once the last one has returned.
+void end_open_dialogs(std::function<void()> then);
+bool ending_open_dialogs();
+// Called by DPIAware::ShowModal() after a dialog has left the stack.
+void on_dialog_returned();
+// The main window is about to be deleted, together with every dialog on it.
+bool too_late_for_dialogs();
 
 template<class P> class DPIAware : public P, public wxInspector::wxInspectable
 {
@@ -251,9 +258,13 @@ public:
 
     int ShowModal()
     {
+        // The loop of a dialog deletes the closed main window, and with it the dialog under its own code.
+        if (too_late_for_dialogs())
+            return wxID_CANCEL;
         dialogStack.push_front(this);
         int r = wxDialog::ShowModal();
         dialogStack.pop_front();
+        on_dialog_returned();
         return r;
     }
 
@@ -567,6 +578,10 @@ bool is_debugger_present();
 /// Make sure the given window fits inside current display
 /// </summary>
 void fit_in_display(wxTopLevelWindow& window, wxSize desired_size);
+
+// Moves the window inside the work area of its parent's display. A window bigger than the work area keeps
+// its top left corner, and its title bar, on screen.
+void clamp_to_work_area(wxTopLevelWindow& window);
 
 
 }}

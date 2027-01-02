@@ -15,6 +15,7 @@
 #include <vector>
 #include <utility>
 
+#include "Support/SolubleFill.hpp"
 #include "BoundingBox.hpp"
 #include "ClipperUtils.hpp"
 #include "ElephantFootCompensation.hpp"
@@ -1016,8 +1017,9 @@ void PrintObject::slice()
             << " object=" << this->model_object()->name;
         if (pcfg.belt_printer.value) {
 
+            // print_z must not include the plate origin, which GCodeWriter subtracts from XY only.
             Point inst_shift = this->instances().empty() ? Point(0, 0)
-                : this->instances().front().shift - this->center_offset();
+                : this->instances().front().shift_without_plate_offset() - this->center_offset();
             BOOST_LOG_TRIVIAL(trace) << "Belt global: object " << this->model_object()->name
                 << " instances=" << this->instances().size()
                 << " shift=(" << unscale<double>(inst_shift.x()) << ", " << unscale<double>(inst_shift.y()) << ")";
@@ -1412,6 +1414,7 @@ void PrintObject::slice_volumes()
     }
 
     std::vector<float>                   slice_zs      = zs_from_layers(m_layers);
+    std::vector<VolumeSlices> soluble_fills;
     std::vector<VolumeSlices> objSliceByVolume;
     if (!slice_zs.empty()) {
         objSliceByVolume = slice_volumes_inner(
@@ -1432,6 +1435,17 @@ void PrintObject::slice_volumes()
     //groupingVolumes(objSliceByVolumeParts, firstLayerObjSliceByGroups, scaled_resolution);
     //applyNegtiveVolumes(this->model_object()->volumes, objSliceByVolume, firstLayerObjSliceByGroups, scaled_resolution);
     firstLayerObjSliceByVolume = objSliceByVolume;
+        // Keep empty slots so layer range indices remain valid. Hold
+        // sacrificial sections out of all permanent-part operations.
+        for (const auto *v : this->model_object()->volumes) {
+            if (!SupportRemoval::is_fill(*v)) continue;
+            for (auto &vs : objSliceByVolume)
+                if (vs.volume_id == v->id()) {
+                    soluble_fills.push_back({vs.volume_id, std::move(vs.slices)});
+                    vs.slices.resize(slice_zs.size());
+                    break;
+                }
+        }
 
     std::vector<std::vector<ExPolygons>> region_slices =
         slices_to_regions(print->config(), *this, this->model_object()->volumes, *m_shared_regions, slice_zs,
@@ -1508,7 +1522,7 @@ void PrintObject::slice_volumes()
         //BBS: this part has been changed a lot to support seperated contour and hole size compensation
 	    tbb::parallel_for(
 	        tbb::blocked_range<size_t>(0, m_layers.size()),
-			[this, xy_hole_scaled, xy_contour_scaled, elephant_foot_compensation_scaled, &lslices_elfoot_uncompensated](const tbb::blocked_range<size_t>& range) {
+			[this, xy_hole_scaled, xy_contour_scaled, elephant_foot_compensation_scaled, &lslices_elfoot_uncompensated, &soluble_fills](const tbb::blocked_range<size_t>& range) {
 	            for (size_t layer_id = range.begin(); layer_id < range.end(); ++ layer_id) {
 	                m_print->throw_if_canceled();
 	                Layer *layer = m_layers[layer_id];
@@ -1610,7 +1624,26 @@ void PrintObject::slice_volumes()
                             }
                         }
 	                }
-	                // Merge all regions' slices to get islands, chain them by a shortest path.
+	                // Permanent geometry wins after paint, modifiers and
+                // compensation. The normal overhang and tree planners
+                // see the assembled part, including sacrificial infill.
+                for (const auto &fill : soluble_fills) {
+                    if (layer_id >= fill.slices.size() || fill.slices[layer_id].empty()) continue;
+                    const auto range_it = layer_range_first(m_shared_regions->layer_ranges, layer->slice_z);
+                    const auto &volumes = range_it->volume_regions;
+                    auto it = std::find_if(volumes.begin(), volumes.end(), [&](const auto &region) {
+                        return region.model_volume->id() == fill.volume_id && region.region;
+                    });
+                    if (it == volumes.end())
+                        throw SlicingError(_u8L("Could not find the soluble fill region at this layer."));
+                    Polygons occupied;
+                    for (auto *r : layer->regions())
+                        polygons_append(occupied, to_polygons(r->slices.surfaces));
+                    auto owned = diff_ex(union_ex(fill.slices[layer_id]), occupied);
+                    auto *dst = layer->regions()[it->region->print_object_region_id()];
+                    dst->slices.append(std::move(owned), stInternal);
+                }
+                // Merge all regions' slices to get islands, chain them by a shortest path.
 	                layer->make_slices();
 	            }
 	        });

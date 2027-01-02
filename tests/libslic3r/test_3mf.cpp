@@ -36,6 +36,7 @@
 #include "libslic3r/TriangleSelector.hpp"
 #include "libslic3r/TextureDisplacement.hpp"
 #include "libslic3r/EmbossShape.hpp"
+#include "libslic3r/libslic3r.h"
 #include "libslic3r/TextConfiguration.hpp"
 #include <memory>
 #include <optional>
@@ -691,6 +692,49 @@ TEST_CASE("A plate's G-code statistics are stored next to its G-code", "[3mf]")
         CHECK(stored == plate.statistics);
 }
 
+TEST_CASE("A rack hotend's own diameter is stored in slice_info", "[3mf][MultiNozzle]")
+{
+    Model        model;
+    ModelObject* object = model.add_object();
+    object->add_volume(make_cube(10., 10., 10.));
+    object->add_instance();
+    ScopedTemporaryDir backup_dir("orca_rack_diameter_src");
+    model.set_backup_path(backup_dir.string());
+
+    // One extruder with a nine-hotend rack, configured as 0.4, and a filament sliced for a 0.6 hotend in it.
+    DynamicPrintConfig cfg = DynamicPrintConfig::full_print_config();
+    cfg.set_deserialize_strict("extruder_max_nozzle_count", "9");
+    cfg.set_deserialize_strict("nozzle_diameter", "0.4");
+    FilamentInfo filament;
+    filament.id              = 0;
+    filament.type            = "PETG";
+    filament.color           = "#C0C0C0";
+    filament.used_for_object = true;
+    filament.nozzle_diameter = 0.6;
+
+    PlateData plate;
+    plate.plate_index     = 0;
+    plate.is_sliced_valid = true;
+    plate.slice_filaments_info.push_back(filament);
+    ScopedTemporaryFile file(".3mf");
+    const std::string   path = file.string();
+    StoreParams         sp;
+    sp.path     = path.c_str();
+    sp.model    = &model;
+    sp.config   = &cfg;
+    sp.strategy = SaveStrategy::Zip64 | SaveStrategy::Silence;
+    sp.plate_data_list.push_back(&plate);
+    REQUIRE(store_bbs_3mf(sp));
+
+    std::string slice_info;
+    REQUIRE(read_cad_recipe_entry(path, slice_info, "Metadata/slice_info.config"));
+    std::smatch filament_tag;
+    REQUIRE(std::regex_search(slice_info, filament_tag,
+                              std::regex("<filament id=\"1\"[^>]* nozzle_diameter=\"([0-9.]+)\"[^>]*/>")));
+    INFO(filament_tag.str());
+    CHECK_THAT(std::stod(filament_tag[1].str()), Catch::Matchers::WithinAbs(0.6, 1e-9));
+}
+
 TEST_CASE("A project with a plate id below 1 fails to load", "[3mf][Regression]")
 {
     const int plate_id = GENERATE(0, -1);
@@ -768,6 +812,12 @@ TEST_CASE("Components that share an off-center mesh keep their placement", "[3mf
         { { 60., 0., 0. }, { 64., 4., 1. } },
         { { 90., 0., 0. }, { 92., 4., 1. } },
     };
+    const auto hull = volumes.front()->get_convex_hull_shared_ptr();
+    REQUIRE(hull);
+    const TriangleMesh centered = volumes.front()->mesh().convex_hull_3d();
+    CHECK(hull->its.vertices == centered.its.vertices);
+    CHECK(hull->its.indices == centered.its.indices);
+
     for (size_t i = 0; i < volumes.size(); ++i) {
         INFO("volume " << i);
         REQUIRE(volumes[i]->mesh_ptr() == volumes.front()->mesh_ptr());
@@ -827,6 +877,129 @@ TEST_CASE("An object loads up to the component reference budget and fails past i
         REQUIRE(model.objects.size() == 1);
         CHECK(model.objects.front()->volumes.size() == 1);
     }
+}
+
+TEST_CASE("A 3MF triangle retains paint before or after its vertex indices", "[3mf][Regression]")
+{
+    ScopedTemporaryFile temp(".3mf");
+    store_painted_cube(temp.string());
+    // Move only the first face's paint ahead of v1. The second keeps the writer's usual order.
+    REQUIRE(replace_in_3mf_entry(temp.string(), ".model", "paint_color=\"8\"", ""));
+    REQUIRE(replace_in_3mf_entry(temp.string(), ".model", "<triangle v1=", "<triangle paint_color=\"8\" v1="));
+
+    ScopedTemporaryDir backup_dir("orca_paint_order");
+    Model              model;
+    REQUIRE(load_project(temp.string(), model, backup_dir));
+    REQUIRE(model.objects.size() == 1);
+    REQUIRE(model.objects.front()->volumes.size() == 1);
+    const auto& paint = model.objects.front()->volumes.front()->mmu_segmentation_facets;
+    CHECK(paint.get_triangle_as_string(0) == "8");
+    CHECK(paint.get_triangle_as_string(1) == "0C");
+    CHECK(paint.get_triangle_as_string(2).empty());
+}
+
+// A sphere with enough faces to fill several blocks of XML text, painted here and there.
+static const TriangleMesh& store_painted_sphere(const std::string& path)
+{
+    static const TriangleMesh sphere = make_sphere(10., 2. * PI / 220.);
+    Model              source;
+    ModelObject*       object = source.add_object();
+    ModelVolume*       volume = object->add_volume(sphere);
+    object->add_instance();
+    TriangleSelector colors(volume->mesh()), supports(volume->mesh());
+    for (int i = 0; i < int(volume->mesh().its.indices.size()); ++i) {
+        if (i % 3 != 0)
+            colors.set_facet(i, EnforcerBlockerType(1 + i % 20));
+        if (i % 1000 == 7)
+            supports.set_facet(i, EnforcerBlockerType::ENFORCER);
+    }
+    volume->mmu_segmentation_facets.set(colors);
+    volume->supported_facets.set(supports);
+
+    store_project(source, path, SaveStrategy::Zip64 | SaveStrategy::Silence);
+    return sphere;
+}
+
+static void check_painted_sphere(const Model& model, const TriangleMesh& sphere)
+{
+    REQUIRE(model.objects.size() == 1);
+    REQUIRE(model.objects.front()->volumes.size() == 1);
+    const ModelVolume&          volume = *model.objects.front()->volumes.front();
+    const indexed_triangle_set& its    = volume.mesh().its;
+    REQUIRE(its.indices.size() == sphere.its.indices.size());
+    REQUIRE(its.vertices.size() == sphere.its.vertices.size());
+    CHECK(its.indices == sphere.its.indices);
+    // Loading centers the mesh, so compare the edges.
+    float largest = 0.f;
+    for (size_t i = 1; i < its.vertices.size(); ++i)
+        largest = std::max(largest, ((its.vertices[i] - its.vertices[i - 1]) - (sphere.its.vertices[i] - sphere.its.vertices[i - 1])).cwiseAbs().maxCoeff());
+    CHECK(largest < 1e-4f);
+
+    REQUIRE(volume.get_convex_hull_shared_ptr());
+    const indexed_triangle_set& hull          = volume.get_convex_hull_shared_ptr()->its;
+    const TriangleMesh          expected_hull = volume.mesh().convex_hull_3d();
+    REQUIRE(hull.vertices.size() > 1000);
+    CHECK(hull.vertices == expected_hull.its.vertices);
+    CHECK(hull.indices == expected_hull.its.indices);
+
+    TriangleSelector colors(volume.mesh());
+    for (int i = 0; i < int(its.indices.size()); ++i)
+        if (i % 3 != 0)
+            colors.set_facet(i, EnforcerBlockerType(1 + i % 20));
+    const auto expected = colors.serialize();
+    CHECK(volume.mmu_segmentation_facets.get_data().bitstream == expected.bitstream);
+    CHECK(volume.mmu_segmentation_facets.get_data().triangles_to_split.size() == expected.triangles_to_split.size());
+    size_t enforced = 0;
+    for (int i = 0; i < int(its.indices.size()); ++i)
+        enforced += !volume.supported_facets.get_triangle_as_string(i).empty();
+    CHECK(enforced == (its.indices.size() + 992) / 1000);
+}
+
+TEST_CASE("A large painted mesh survives a project round trip", "[3mf]")
+{
+    ScopedTemporaryFile temp(".3mf");
+    const TriangleMesh& sphere = store_painted_sphere(temp.string());
+    REQUIRE(sphere.its.indices.size() > 40000);
+    ScopedTemporaryDir backup_dir("orca_large");
+    Model              model;
+    REQUIRE(load_project(temp.string(), model, backup_dir));
+    check_painted_sphere(model, sphere);
+}
+
+TEST_CASE("Unusual but valid XML inside a large mesh loads the same mesh", "[3mf][Regression]")
+{
+    ScopedTemporaryFile temp(".3mf");
+    const TriangleMesh& sphere = store_painted_sphere(temp.string());
+    // Each of these ends the plain run in the middle of the element list and leaves the rest to the XML parser.
+    const auto [from, to] = GENERATE(table<std::string, std::string>({
+        { "<triangle v1=\"20001\"", "<!-- <vertices> a > b --><triangle v1=\"20001\"" },
+        { "<triangle v1=\"20001\"", "<triangle v1='20001'" },
+        { "<triangle v1=\"20001\"", "<triangle v1=\"&#50;0001\"" },
+        { "<triangle v1=\"20001\"", "<triangle\n\n   v1=\"20001\"" },
+        { "<vertices>", "<vertices  >\n<!-- first -->" },
+    }));
+    CAPTURE(to);
+    REQUIRE(replace_in_3mf_entry(temp.string(), ".model", from, to));
+    ScopedTemporaryDir backup_dir("orca_unusual");
+    Model              model;
+    REQUIRE(load_project(temp.string(), model, backup_dir));
+    check_painted_sphere(model, sphere);
+}
+
+TEST_CASE("A large mesh with a damaged element fails to load", "[3mf][Regression]")
+{
+    ScopedTemporaryFile temp(".3mf");
+    store_painted_sphere(temp.string());
+    const auto [from, to] = GENERATE(table<std::string, std::string>({
+        { "<triangle v1=\"20001\"", "<triangle v1=\"20001" },
+        { "</triangles>", "</triangle>" },
+        { "</vertices>", "<vertex x=\"nan\" y=\"0\" z=\"0\"/></vertices>" },
+    }));
+    CAPTURE(to);
+    REQUIRE(replace_in_3mf_entry(temp.string(), ".model", from, to));
+    ScopedTemporaryDir backup_dir("orca_damaged");
+    Model              model;
+    CHECK_FALSE(load_project(temp.string(), model, backup_dir));
 }
 
 TEST_CASE("A project with malformed paint data loads without the damaged facet", "[3mf][Regression]")
@@ -3139,4 +3312,27 @@ TEST_CASE("A non-Bambu Klipper project names its objects as the G-code does", "[
     };
     CHECK(stored_object_name(Machine::from_bambu_flag(false)) == "Cube_id_0_copy_0");
     CHECK(stored_object_name(Machine::from_bambu_flag(true)) == "Cube");
+}
+
+TEST_CASE("A project lists its objects in the order of the model", "[3mf]")
+{
+    Model model;
+    for (int i = 0; i < 24; ++i) {
+        ModelObject *object = model.add_object();
+        object->name = "object_" + std::to_string(i);
+        object->add_volume(make_cube(5., 5., 5.));
+        object->add_instance();
+    }
+    // The order in the list is not the order in which the objects were created, as after the user has moved one.
+    std::reverse(model.objects.begin(), model.objects.end());
+    ScopedTemporaryFile file(".3mf");
+    store_project(model, file.string(), SaveStrategy::Silence);
+    std::string settings;
+    REQUIRE(read_cad_recipe_entry(file.string(), settings, "Metadata/model_settings.config"));
+    std::string listed, expected;
+    for (size_t at = 0; (at = settings.find("value=\"object_", at)) != std::string::npos; ++at)
+        listed += settings.substr(at + 14, settings.find('"', at + 14) - at - 14) + " ";
+    for (const ModelObject *object : model.objects)
+        expected += object->name.substr(7) + " ";
+    CHECK(listed == expected);
 }

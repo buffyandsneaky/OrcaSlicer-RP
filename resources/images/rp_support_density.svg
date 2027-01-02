@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="336" height="120" viewBox="0 0 336 120">
+<rect width="336" height="120" rx="9" fill="#15283a"/>
+<path d="M168 12V108" stroke="#425669" stroke-width="1.5"/>
+<path d="M32 30h102" stroke="#90aac4" fill="none" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="32" cy="30" r="5" fill="#58daca"/>
+<circle cx="66" cy="30" r="5" fill="#58daca"/>
+<circle cx="100" cy="30" r="5" fill="#58daca"/>
+<circle cx="134" cy="30" r="5" fill="#58daca"/>
+<path d="M32 90h102" stroke="#90aac4" fill="none" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="32" cy="90" r="5" fill="#58daca"/>
+<circle cx="66" cy="90" r="5" fill="#58daca"/>
+<circle cx="100" cy="90" r="5" fill="#58daca"/>
+<circle cx="134" cy="90" r="5" fill="#58daca"/>
+<path d="M151 30v60m-4 -4l4 4 4 -4M147 34l4 -4 4 4" stroke="#ffda68" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M32 15h34m-5 -4l5 4 -5 4M37 11l-5 4 5 4" stroke="#ffda68" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M200 30h102" stroke="#90aac4" fill="none" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="200" cy="30" r="5" fill="#58daca"/>
+<circle cx="220" cy="30" r="5" fill="#58daca"/>
+<circle cx="240" cy="30" r="5" fill="#58daca"/>
+<circle cx="260" cy="30" r="5" fill="#58daca"/>
+<circle cx="280" cy="30" r="5" fill="#58daca"/>
+<circle cx="300" cy="30" r="5" fill="#58daca"/>
+<path d="M200 50h102" stroke="#90aac4" fill="none" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="200" cy="50" r="5" fill="#58daca"/>
+<circle cx="220" cy="50" r="5" fill="#58daca"/>
+<circle cx="240" cy="50" r="5" fill="#58daca"/>
+<circle cx="260" cy="50" r="5" fill="#58daca"/>
+<circle cx="280" cy="50" r="5" fill="#58daca"/>
+<circle cx="300" cy="50" r="5" fill="#58daca"/>
+<path d="M200 70h102" stroke="#90aac4" fill="none" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="200" cy="70" r="5" fill="#58daca"/>
+<circle cx="220" cy="70" r="5" fill="#58daca"/>
+<circle cx="240" cy="70" r="5" fill="#58daca"/>
+<circle cx="260" cy="70" r="5" fill="#58daca"/>
+<circle cx="280" cy="70" r="5" fill="#58daca"/>
+<circle cx="300" cy="70" r="5" fill="#58daca"/>
+<path d="M200 90h102" stroke="#90aac4" fill="none" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="200" cy="90" r="5" fill="#58daca"/>
+<circle cx="220" cy="90" r="5" fill="#58daca"/>
+<circle cx="240" cy="90" r="5" fill="#58daca"/>
+<circle cx="260" cy="90" r="5" fill="#58daca"/>
+<circle cx="280" cy="90" r="5" fill="#58daca"/>
+<circle cx="300" cy="90" r="5" fill="#58daca"/>
+<path d="M319 30v20m-4 -4l4 4 4 -4M315 34l4 -4 4 4" stroke="#ffda68" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M200 15h20m-5 -4l5 4 -5 4M205 11l-5 4 5 4" stroke="#ffda68" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+
+</svg>
