@@ -1,0 +1,23 @@
+# OrcaSlicer-RP b6b31a52 · experimental desktop preview
+
+[Download and checksums](https://github.com/buffyandsneaky/OrcaSlicer-RP/releases/tag/rp-preview-b6b31a52) · [Installation](INSTALL.md) · [Guide](GUIDE.md) · [Source](https://github.com/buffyandsneaky/OrcaSlicer-RP/tree/rp-preview-b6b31a52)
+
+Windows x64 is packaged and desktop-tested. Linux x86-64 and macOS arm64 are [build targets](https://github.com/buffyandsneaky/OrcaSlicer-RP/actions/runs/53233111702). No Linux or Mac download is claimed until an asset is listed.
+
+### What to try first
+
+- **Painting.** Use full-model painting or restrict edits to the visible surface or a hand-selected region. Existing paint keeps its color IDs. A filament assigned to soluble regions stays out of new model paint, number shortcuts and remap.
+- **Support Engineering.** Inspect estimated removal risks, try a small suggestion or add a local fill by hand. Circle, Sphere, Triangle and Fill to surface also work without a suggestion. Check access, save, reslice and inspect deposition. A temporary brace supplies no permanent strength.
+- **Large projects.** Dense import and the Joker load/save test were substantially faster in historical matched trials. See the [charts and qualifications](ENGINEERING.md) for actual builds, memory use and exceptions. Higher core counts do not guarantee proportionate gains.
+
+### Before printing
+
+Some small workloads were slower and earlier Moonwalk runs used more memory than stock. U1 tool-change checks cover generated commands only. Back up original projects. New support volumes, grouping choices and corrected planner behavior can change G-code and estimated material use. Respect all reach, collision, compatibility and water warnings. Check the actual sliced plate before sharing or using it. A failed explicit CLI export may leave a previous successful file in place. Never print a diagnostic .unvalidated file.
+
+> [!IMPORTANT]
+> **Printing on Bambu printers**  
+> BambuStudio-RP is an independent, unofficial build. It lacks Bambu Lab’s official signing and authorization. Direct network printing may be unavailable. Keep your editable RP project and use **Export plate sliced file** to create a **.gcode.3mf**. Open that sliced file in compatible official Bambu Studio and send the existing plate only if it opens in Preview and allows printing. **Do not reslice in official Bambu Studio.** Reslicing can lose Support Engineering changes. Alternatively, use supported LAN Only printing with the required model and firmware settings, or print the sliced file from supported removable media. No route has completed physical qualification here. [Formats, requirements and limits](INSTALL.md#printing-with-bambu-printers).
+
+[Testing files](https://github.com/buffyandsneaky/OrcaSlicer-RP/releases/download/rp-preview-b6b31a52/RP-Testing-files.zip) · [Change history](CHANGELOG.md) · [Reproduce the checks](TESTING.md)
+
+Thanks to OrcaSlicer maintainers and the wider Slic3r family. This is an independent evaluation release. No endorsement or completed physical print qualification is implied.
