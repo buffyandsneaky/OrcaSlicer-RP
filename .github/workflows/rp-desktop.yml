@@ -10,6 +10,7 @@ on:
         options:
           - both
           - macos-15
+          - macos-26
           - ubuntu-24.04
         default: both
 permissions:
@@ -19,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON((inputs.target == 'macos-15' && '["macos-15"]') || (inputs.target == 'ubuntu-24.04' && '["ubuntu-24.04"]') || '["ubuntu-24.04","macos-15"]') }}
+        os: ${{ fromJSON((inputs.target == 'macos-26' && '["macos-26"]') || (inputs.target == 'macos-15' && '["macos-15"]') || (inputs.target == 'ubuntu-24.04' && '["ubuntu-24.04"]') || '["ubuntu-24.04","macos-15"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 345
     env:
@@ -42,10 +43,27 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/tools"
           "$RUNNER_TEMP/tools/bin/pip" install cmake==3.31.6
           echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
+      - name: Cache compiled dependencies
+        uses: actions/cache/restore@v4
+        id: libraries
+        with:
+          path: deps/build/**/OrcaSlicer_dep
+          key: orca-rp-v1-${{ matrix.os }}-${{ hashFiles('deps/**', 'build_linux.sh', 'build_release_macos.sh') }}
+      - name: Compile Linux dependencies
+        if: runner.os == 'Linux' && steps.libraries.outputs.cache-hit != 'true'
+        run: ./build_linux.sh -drlL
+      - name: Compile macOS dependencies
+        if: runner.os == 'macOS' && steps.libraries.outputs.cache-hit != 'true'
+        run: ./build_release_macos.sh -dx -j 3 -a arm64 -t 10.15
+      - name: Save dependency prefix before compiling the application
+        if: steps.libraries.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: deps/build/**/OrcaSlicer_dep
+          key: ${{ steps.libraries.outputs.cache-primary-key }}
       - name: Build Linux AppImage
         if: runner.os == 'Linux'
         run: |
-          ./build_linux.sh -drlL
           ./build_linux.sh -isrlLP
           mkdir -p dist
           image=$(find build -maxdepth 1 -name 'OrcaSlicer_Linux_V*.AppImage' -print -quit)
@@ -57,7 +75,6 @@ jobs:
       - name: Build macOS Apple silicon application
         if: runner.os == 'macOS'
         run: |
-          ./build_release_macos.sh -dx -j 3 -a arm64 -t 10.15
           ./build_release_macos.sh -sx -j 3 -a arm64 -t 10.15
           bundle="build/arm64/OrcaSlicer/OrcaSlicer.app"
           test -s "$bundle/Contents/Info.plist"
