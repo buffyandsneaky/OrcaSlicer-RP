@@ -62,7 +62,7 @@ Keep ordinary supports where they are easy to reach. Choose the support base, co
 
 ![OrcaSlicer-RP close-up of a yellow PVA band across the four white fingers of Moonwalk’s glove. The Sphere tool and PVA slot 4 are visible.](docs/RP/media/pva-brace.png)
 
-*Temporary reinforcement on Moonwalk by Pesfru. The yellow band shows where we placed PVA with the Sphere brush on a separate copy. [See how to paint and check the brace](docs/RP/SUPPORT-ENGINEERING.md#brace-a-delicate-feature).*
+*Temporary reinforcement on Moonwalk. The yellow band shows where we placed PVA with the Sphere brush on a separate copy. [See how to paint and check the brace](docs/RP/SUPPORT-ENGINEERING.md#brace-a-delicate-feature).*
 
 **Find water path** checks whether water can reach the fill after the part leaves the plate. **Save and reslice** preserves your edits and regenerates conventional supports around the temporary geometry. Inspect the new **Preview → Filament** paths and total material use, including the tower and flushing. The original model and your modifiers stay intact.
 
@@ -86,7 +86,11 @@ These are historical Windows measurements of OrcaSlicer 2.5.3 and RP `6d2285c3`.
 
 ## Models and credits
 
-*The Moonwalk Legend – Iconic Dance Pose* by **Pesfru** appears in the screenshots. The [Testing files](https://github.com/buffyandsneaky/OrcaSlicer-RP/releases/download/rp-preview-b6b31a52/RP-Testing-files.zip) contain three original practice models, **Arch**, **Fluted** and **Dense**, with source, license and checksums. The Moonwalk project and third-party benchmark models are excluded.
+**[Download Moonwalk.3mf](https://raw.githubusercontent.com/buffyandsneaky/OrcaSlicer-RP/main/docs/RP/examples/Moonwalk.3mf)** · Pegged figure · 21.4 MiB · [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/)
+
+*The Moonwalk Legend – Iconic Dance Pose* is available as a two-plate H2C project with 131 saved soluble fills. This version differs from the earlier examples in the screenshots and performance charts. [Project settings, compatibility and checksum](docs/RP/TESTING.md#moonwalk-download)
+
+The [Testing files](https://github.com/buffyandsneaky/OrcaSlicer-RP/releases/download/rp-preview-b6b31a52/RP-Testing-files.zip) contain three original practice models, **Arch**, **Fluted** and **Dense**, with source, license and checksums. Download Moonwalk separately.
 
 Thank you to the OrcaSlicer community, the OrcaSlicer maintainers and Bambu Lab, Prusa Research and the Slic3r contributors. This is an independently maintained experimental fork. Physical print quality, support removal and dissolution still need qualification.
 

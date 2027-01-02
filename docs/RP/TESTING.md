@@ -23,10 +23,20 @@ The kit includes source, a license, per-file hashes and three new geometry examp
 - Record elapsed time, user plus kernel CPU, peak working set and peak private commit. **Effective cores** = CPU seconds / elapsed seconds. **Time saved** = 100 × (stock time − RP time) / stock time. Use the same calculation on peak memory. A negative saving is a regression. Report repetitions and spread.
 - Preserve raw file hashes. Compare G-code with comments removed, then compare again ignoring only the exact progress opcode M73. Compare ordered deposition by layer, start and end XYZ, extrusion, role, active tool, arcs and nozzle changes. Compare support and model paths separately. Inspect tower travel, timelapse position and printer limits even when deposition matches.
 
+## Moonwalk download
+
+[Download Moonwalk.3mf](https://raw.githubusercontent.com/buffyandsneaky/OrcaSlicer-RP/main/docs/RP/examples/Moonwalk.3mf) · [View the project file on GitHub](examples/Moonwalk.3mf) · [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/)
+
+Open this pegged figure as a **project** to keep its two plates, painted surfaces, modifiers and 131 saved fill records. The project uses a Bambu Lab H2C profile, PLA in slots 1–3 and PVA in slot 4. The support base is Default. Both the support interface and local soluble fill use slot 4. The file contains no sliced G-code.
+
+**Compatibility.** BambuStudio-RP opened the project in the Windows import check. OrcaSlicer-RP’s command-line importer needed `--allow-newer-file` because Bambu Studio 2.9.2.62 wrote the project. It mapped `ensure_vertical_shell_thickness` from `enabled` to `ensure_all` and reported missing local presets. Check the printer, filament profiles, colors and nozzle assignments before slicing. Inspect the result in Preview. This check covered import only.
+
+**SHA-256** · `e36db19303b1e4bf082501e56da3d8834b3edffaff6757f6230316f4c57dfa73`
+
 ## Moonwalk case study
 
 The owner reported smooth ordinary painting with Regional Painting disabled. The desktop project inspected for publication has 1,064,812 model triangles and two 12-triangle modifiers. It stores **153** fill records, a Default support base, three PLA slots and PVA as the interface in slot 4. It contains no embedded G-code. The owner reported sending the job to a printer. The transfer route and finished result are unconfirmed. The earlier timed case and the 154-, 157- and 165-fill diagnostic cases were separate revisions.
 
-The original model, *The Moonwalk Legend – Iconic Dance Pose*, is credited to Pesfru. The historical bundle is excluded. Only use models you have permission to use and share.
+The pegged download is a different revision. The historical benchmark projects remain private.
 
 The private historical set also included Joker, Charzard, Dobby, Frankenstein and H2C10M. Geometry substitutes demonstrate the method. They cannot reproduce the original times. No redistribution rights are inferred from an empty license field or the slicer's software license.
